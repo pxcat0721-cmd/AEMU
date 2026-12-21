@@ -83,35 +83,74 @@ jobs:
   ios:
     needs: ios-kept
     if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: xcode-27
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
         run: |
-          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
+          BEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$BEST_XCODE" ]; then
+            echo "DEVELOPER_DIR=$BEST_XCODE/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$BEST_XCODE/Contents/Developer"
+          fi
+          xcrun --sdk iphoneos --show-sdk-version
 
-      # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
-      # themselves as well, so that a change to guest/ does not build them again.
-      - uses: actions/cache@v6
-        id: bundle
-        with:
-          path: |
-            build/gpu/bundle/reims-graphics.bundle
-            build/gpu/bundle-watch/reims-graphics.bundle
-            build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
-
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
+      # Extract unmodified upstream (2a991cbc) Xcode 27.2 guest binaries and Metal bundles from
+      # tiann/iDroid beta APK, then compile merged guest-installer (idroid-installd) and guest-store
+      # from source on this runner.
+      - name: Upstream Xcode 27.2 guest binaries and Metal bundles
         run: |
-          scripts/build-camera.sh
-          scripts/build-audio.sh
-          scripts/build-gamepad.sh
-          scripts/build-installer.sh
-          scripts/build-dns.sh
-          scripts/build-location.sh
+          curl -fsSL -o "$RUNNER_TEMP/upstream-beta.apk" \
+            https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
+          mkdir -p "$RUNNER_TEMP/up"
+          unzip -q "$RUNNER_TEMP/upstream-beta.apk" 'assets/*' -d "$RUNNER_TEMP/up"
+          UP="$RUNNER_TEMP/up/assets"
+          mkdir -p build/camera build/guest-audio build/guest-audio-mac build/guest-gamepad \
+            build/guest-installer/share build/guest-dns build/guest-location \
+            build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac
+          cp "$UP/camera/ISP.mediacapture" build/camera/
+          cp -R "$UP/audio/iDroidAudio.driver" build/guest-audio/
+          cp -R "$UP/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
+          cp -R "$UP/gamepad/GamepadOutput.plugin" build/guest-gamepad/
+          cp "$UP/daemons/idroid-dns" build/guest-dns/idroid-dns
+          cp "$UP/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
+          cp "$UP/daemons/idroid-location" build/guest-location/idroid-location
+          cp "$UP/daemons/idroid-pkgclient" build/guest-installer/
+          cp "$UP/daemons/idroid-map-snapshot.dylib" build/guest-installer/
+          cp "$UP/daemons/idroid-sensors.dylib" build/guest-installer/
+          cp "$UP/daemons-mac/idroid-mac-input" build/guest-installer/
+          cp -R "$UP/share/Payload" build/guest-installer/share/
+          cp -R "$UP/gpu/reims-graphics.bundle" build/gpu/bundle/
+          cp -R "$UP/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
+          cp -R "$UP/gpu-mac/reims-graphics.bundle" build/gpu/bundle-mac/
+          chmod +x \
+            build/camera/ISP.mediacapture \
+            build/guest-audio/iDroidAudio.driver/iDroidAudio \
+            build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio \
+            build/guest-gamepad/GamepadOutput.plugin/GamepadOutput \
+            build/guest-dns/idroid-dns build/guest-dns/idroid-dns-mac \
+            build/guest-location/idroid-location \
+            build/guest-installer/idroid-pkgclient \
+            build/guest-installer/idroid-map-snapshot.dylib \
+            build/guest-installer/idroid-sensors.dylib \
+            build/guest-installer/idroid-mac-input \
+            build/guest-installer/share/Payload/Install.app/Install \
+            build/guest-installer/share/Payload/Install.app/PlugIns/Folder.appex/Folder \
+            build/guest-installer/share/Payload/Install.app/PlugIns/Share.appex/Share \
+            build/gpu/bundle/reims-graphics.bundle/reims-graphics \
+            build/gpu/bundle-watch/reims-graphics.bundle/reims-graphics \
+            build/gpu/bundle-mac/reims-graphics.bundle/Contents/MacOS/reims-graphics
+
+      - name: Build merged idroid-installd (iOS)
+        run: |
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min="$SDK_VER" -O1 -g -Wall -fobjc-arc \
+            -framework Foundation guest/installer/idroid-installd.m -o build/guest-installer/idroid-installd
+          rm -rf build/guest-installer/idroid-installd.dSYM
+          codesign -f -s - --entitlements guest/installer/entitlements.plist build/guest-installer/idroid-installd
+          ls -l build/guest-installer/idroid-installd
+
       - uses: actions/cache@v6
         with:
           path: |
@@ -121,11 +160,6 @@ jobs:
           restore-keys: store-src-
       - name: Store, Anisette and FairPlay daemons (iOS)
         run: scripts/build-store.sh
-      - name: Metal bundles
-        if: steps.bundle.outputs.cache-hit != 'true'
-        run: |
-          scripts/gpu-sources.sh reims-vgpu
-          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
 
       # One archive, which keeps the files' modes as they are: an artifact's files lose them.
       - name: Pack
