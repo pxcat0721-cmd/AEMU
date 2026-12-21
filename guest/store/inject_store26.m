@@ -3041,6 +3041,7 @@ rw_proc_wants_icloud_identity_align(const char *proc)
 	       strcmp(proc, "ind") == 0 ||
 	       strcmp(proc, "familycircled") == 0 ||
 	       strcmp(proc, "cloudd") == 0 ||
+	       strcmp(proc, "bird") == 0 ||
 	       strcmp(proc, "com.apple.sbd") == 0 ||
 	       strcmp(proc, "findmydeviced") == 0 ||
 	       strcmp(proc, "findmylocated") == 0 ||
@@ -25910,10 +25911,13 @@ redwood_store26_init(void)
 			rw_install_store_crash_diag();
 			rw_install_nserror_diag_hooks();
 			install_bird_reachability_hooks();
+			install_anisette_hooks();
+			rw_install_sbd_fm_nsurl_hooks(true, "bird_nsurl");
+			int rcnt = rw_install_nshttp_resp_diag();
 			typedef int (*rw_sb_check_fn)(pid_t, const char *, int, ...);
 			rw_sb_check_fn sb_fn = (rw_sb_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
 			int sb_res = sb_fn != NULL ? sb_fn(getpid(), NULL, 0) : -1;
-			rw_log("redwood_store[bird]: loaded (kc=1 bgst=1 crash+nserror diag armed stack=24M sb=%d)\n", sb_res);
+			rw_log("redwood_store[bird]: loaded (kc=1 bgst=1 ani=1 resp=%d crash+nserror diag armed stack=24M sb=%d)\n", rcnt, sb_res);
 		}
 		bool is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);
 		bool is_pcs_sync = (strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 || is_sbd);
