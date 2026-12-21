@@ -4390,11 +4390,6 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name, uint64_t key) {
   return true;
 }
 
-uint32_t trailer_size(uint64_t options) {
-  static const uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
-  return kSizes[(options >> 24) & 7];
-}
-
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size,
                       uint32_t* out_member, bool* out_more, uint64_t key) {
   return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size, out_member,

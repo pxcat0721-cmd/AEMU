@@ -116,4 +116,3 @@ Runtime-disable-optimal-color-AFBC-on-PanVK.patch
 Pull-scaled-vertex-attributes-missing-fixed-function.patch
 Runtime-avoid-multisample-tile-reads-on-PowerVR-buil.patch
 Runtime-keep-XR10-surface-alpha-in-views-and-feedbac.patch
-Runtime-keep-Adreno-sampled-target-layout-full-pass-.patch
