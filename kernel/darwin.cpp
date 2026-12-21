@@ -6,6 +6,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <cerrno>
 #include <climits>
@@ -85,11 +86,15 @@ int open_flags_to_linux(int d, const char* host_path) {
   if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
   if (d & O_SYMLINK_) {
-    // O_SYMLINK opens a symlink itself as O_PATH|O_NOFOLLOW; regular files and directories
-    // must open normally so fchflags, ffsctl, fsetattrlist, f*xattr, and getdents64 work.
+    // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
+    // fail with EBADF when BrowserEngineKit marks a completed download syncable.
+    // Directories too, as XNU does: an O_PATH one lists nothing (getdents64 EBADF), and
+    // mkbom, which opens the folder it records with O_SYMLINK, wrote an empty BOM (so
+    // pkgbuild could build no package).
+    // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
     l |= O_NOFOLLOW;
     struct stat st;
-    if (host_path && lstat(host_path, &st) == 0 && S_ISLNK(st.st_mode)) l |= O_PATH;
+    if (!host_path || lstat(host_path, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) l |= O_PATH;
   }
   return l;
 }
@@ -567,6 +572,16 @@ bool is_macos_sealed_fd(int fd) {
   return is_macos_sealed_host_path(buf);
 }
 
+void whole_second_times(struct ::stat& st) {
+  st.st_atim.tv_nsec = 0;
+  st.st_mtim.tv_nsec = 0;
+  st.st_ctim.tv_nsec = 0;
+}
+
+void sealed_volume_times(const char* host_path, struct ::stat& st) {
+  if (is_macos_sealed_host_path(host_path)) whole_second_times(st);
+}
+
 bool (*g_read_only_folders)() = nullptr;
 bool (*g_on_attached_volume)(const char* host_path) = nullptr;
 
@@ -746,6 +761,10 @@ Owner default_owner(const char* host_path, int fd) {
   }
   const size_t rl = path::root_len();
   const char* p = (rl > 1 && strncmp(host_path, path::root(), rl) == 0) ? host_path + rl : host_path;
+  // A Mac's /Applications is root:admin (and 775): the admin users install apps there.
+  constexpr uint32_t kAdmin = 80;
+  if (g_macos_ssv && (!strcmp(p, "/Applications") || !strcmp(p, "/Applications/")))
+    return {0, kAdmin};
   for (const char* s = strchr(p, '/'); s; s = strchr(s + 1, '/')) {
     if (s[1] == 'p' && strncmp(s, "/private/var/", 13) == 0) {
       if (strncmp(s + 13, "mobile", 6) == 0 && (s[19] == 0 || s[19] == '/')) return user;
@@ -756,6 +775,34 @@ Owner default_owner(const char* host_path, int fd) {
     }
   }
   return {0, 0};
+}
+
+// A symbolic link has no owner of its own here: Linux keeps user.* attributes off links, so
+// none can be recorded. Whoever made one could write to the directory it is in, which as a rule
+// is that directory's owner's: a link a user makes in a folder of theirs outside the home (their
+// temporary directory under /private/var/folders, where Squirrel's ShipIt stages an update and
+// then takes ownership of every item) is theirs as on XNU, not root's.
+static Owner link_owner(const char* host_path, int fd) {
+  char buf[path::kMax];
+  const bool through_fd = host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0;
+  if (!host_path || through_fd) {
+    char link[64];
+    if (!through_fd) path::format_proc_self_fd(link, sizeof link, fd);
+    ssize_t n = readlink(through_fd ? host_path : link, buf, sizeof buf - 1);
+    if (n <= 0) return default_owner(host_path, fd);
+    buf[n] = 0;
+    host_path = buf;
+  }
+  const char* slash = strrchr(host_path, '/');
+  if (!slash) return default_owner(host_path, -1);
+  char parent[path::kMax];
+  const size_t length = slash == host_path ? 1 : static_cast<size_t>(slash - host_path);  // "/" kept
+  if (length >= sizeof parent) return default_owner(host_path, -1);
+  memcpy(parent, host_path, length);
+  parent[length] = 0;
+  uint32_t own[2];
+  if (lgetxattr(parent, kOwnerAttr, own, sizeof own) == sizeof own) return {own[0], own[1]};
+  return default_owner(parent, -1);
 }
 
 // Whether host_path is under the installed apps' directory: at the start of the guest's path,
@@ -854,6 +901,16 @@ int chmod_extended(const char* host_path, int fd, uint32_t uid, uint32_t gid, in
   return 0;
 }
 
+}  // namespace idroid::darwin
+
+namespace idroid::proc {
+// proc.cpp's; weak, so that a program built with this file and not that one (the host
+// tests) shows a terminal as any other device.
+uint32_t pty_owner(unsigned n) __attribute__((weak));
+}  // namespace idroid::proc
+
+namespace idroid::darwin {
+
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
   const bool immutable = host_path && is_immutable_system_path(host_path);
@@ -872,6 +929,14 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     }
   }
   if (!need_owner && !need_mode) return;
+  if (need_owner && proc::pty_owner && S_ISCHR(st.st_mode) && major(st.st_rdev) == 136) {
+    // A pseudo-terminal's far end (Linux's devpts major; the minor is its number): the
+    // user grantpt gave it to, with the group tty, as XNU's pty_grant makes it. The host's
+    // node is the app's user's, whom the guest sees as root. Its mode is the host's.
+    st.st_uid = proc::pty_owner(minor(st.st_rdev));
+    st.st_gid = 4;
+    return;
+  }
   if (immutable) {
     if (need_owner) {
       st.st_uid = st.st_gid = 0;
@@ -894,7 +959,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       st.st_uid = own[0];
       st.st_gid = own[1];
     } else {
-      const Owner def = default_owner(host_path, fd);
+      const Owner def = S_ISLNK(st.st_mode) ? link_owner(host_path, fd) : default_owner(host_path, fd);
       st.st_uid = def.uid;
       st.st_gid = def.gid;
     }
