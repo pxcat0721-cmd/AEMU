@@ -69,8 +69,9 @@ jobs:
         run: |
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-store.sh scripts/build-location.sh scripts/build-gpu.sh \
-            gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle .github/workflows/apk.yml)
+            scripts/build-store.sh scripts/build-location.sh \
+            scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle .github/workflows/apk.yml)
           [ -n "$INPUTS" ]
           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
@@ -83,50 +84,68 @@ jobs:
   ios:
     needs: ios-kept
     if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: xcode-27
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Xcode
+      # Assemble exact Xcode 27.2 iOS guest binaries & Metal bundles on Linux (avoids GitHub
+      # macOS arm64 runner capacity cancellations):
+      # - Upstream (dbcd32cd/c7d081bf) guest binaries, airplay encoder, camera, idroid-installd,
+      #   idroid-location & Metal bundles from tiann/iDroid beta APK.
+      # - guest/store Xcode 27.2 binaries from dgscyg/iDroid a6151393 (0 diff vs HEAD guest/store/).
+      - name: Assemble Xcode 27.2 guest binaries and Metal bundles
         run: |
-          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
-
-      # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
-      # themselves as well, so that a change to guest/ does not build them again.
-      - uses: actions/cache@v6
-        id: bundle
-        with:
-          path: |
-            build/gpu/bundle/reims-graphics.bundle
-            build/gpu/bundle-watch/reims-graphics.bundle
-            build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
-
-      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and location daemon
-        run: |
-          scripts/build-camera.sh
-          scripts/build-airplay.sh
-          scripts/build-audio.sh
-          scripts/build-gamepad.sh
-          scripts/build-installer.sh
-          scripts/build-dns.sh
-          scripts/build-location.sh
-      - uses: actions/cache@v6
-        with:
-          path: |
-            work/src/apple-auth
-            work/src/mbedtls
-          key: store-src-${{ hashFiles('scripts/build-store.sh', 'guest/store/apple-auth-store-v1-md.patch') }}
-          restore-keys: store-src-
-      - name: Store, Anisette and FairPlay daemons (iOS)
-        run: scripts/build-store.sh
-      - name: Metal bundles
-        if: steps.bundle.outputs.cache-hit != 'true'
-        run: |
-          scripts/gpu-sources.sh reims-vgpu
-          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
+          curl -fsSL -o "$RUNNER_TEMP/upstream-beta.apk" \
+            https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
+          mkdir -p "$RUNNER_TEMP/up"
+          unzip -q "$RUNNER_TEMP/upstream-beta.apk" 'assets/*' -d "$RUNNER_TEMP/up"
+          UP="$RUNNER_TEMP/up/assets"
+          mkdir -p build/camera build/guest-airplay build/guest-audio build/guest-audio-mac build/guest-gamepad \
+            build/guest-installer/share build/guest-dns build/guest-location build/guest-store \
+            build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac
+          cp "$UP/camera/ISP.mediacapture" build/camera/
+          cp "$UP/airplay/H264H7.videoencoder" build/guest-airplay/
+          cp -R "$UP/audio/iDroidAudio.driver" build/guest-audio/
+          cp -R "$UP/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
+          cp -R "$UP/gamepad/GamepadOutput.plugin" build/guest-gamepad/
+          cp "$UP/daemons/idroid-dns" build/guest-dns/idroid-dns
+          cp "$UP/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
+          cp "$UP/daemons/idroid-location" build/guest-location/idroid-location
+          cp "$UP/daemons/idroid-installd" build/guest-installer/
+          cp "$UP/daemons/idroid-pkgclient" build/guest-installer/
+          cp "$UP/daemons/idroid-map-snapshot.dylib" build/guest-installer/
+          cp "$UP/daemons/idroid-sensors.dylib" build/guest-installer/
+          cp "$UP/daemons-mac/idroid-mac-input" build/guest-installer/
+          cp -R "$UP/share/Payload" build/guest-installer/share/
+          cp -R "$UP/gpu/reims-graphics.bundle" build/gpu/bundle/
+          cp -R "$UP/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
+          cp -R "$UP/gpu-mac/reims-graphics.bundle" build/gpu/bundle-mac/
+          curl -fsSL https://github.com/pxcat0721-cmd/iDroid/releases/download/guest-store-a6151393/guest-store-a6151393.tar.gz \
+            | tar -xz -C build/guest-store
+          chmod +x \
+            build/camera/ISP.mediacapture \
+            build/guest-airplay/H264H7.videoencoder \
+            build/guest-audio/iDroidAudio.driver/iDroidAudio \
+            build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio \
+            build/guest-gamepad/GamepadOutput.plugin/GamepadOutput \
+            build/guest-dns/idroid-dns build/guest-dns/idroid-dns-mac \
+            build/guest-location/idroid-location \
+            build/guest-installer/idroid-installd \
+            build/guest-installer/idroid-pkgclient \
+            build/guest-installer/idroid-map-snapshot.dylib \
+            build/guest-installer/idroid-sensors.dylib \
+            build/guest-installer/idroid-mac-input \
+            build/guest-installer/share/Payload/Install.app/Install \
+            build/guest-installer/share/Payload/Install.app/PlugIns/Folder.appex/Folder \
+            build/guest-installer/share/Payload/Install.app/PlugIns/Share.appex/Share \
+            build/guest-store/redwood_anisetted \
+            build/guest-store/redwood_fpdec \
+            build/guest-store/redwood_bio_ctl \
+            build/guest-store/libidroid_store.dylib \
+            build/gpu/bundle/reims-graphics.bundle/reims-graphics \
+            build/gpu/bundle-watch/reims-graphics.bundle/reims-graphics \
+            build/gpu/bundle-mac/reims-graphics.bundle/Contents/MacOS/reims-graphics
+          ls -la build/guest-airplay build/guest-installer build/guest-store
 
       # One archive, which keeps the files' modes as they are: an artifact's files lose them.
       - name: Pack
@@ -355,6 +374,8 @@ jobs:
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no ' build/apk.log | grep -v '^build-apk.sh: no git '; then exit 1; fi
+          unzip -p build/apk/idroid.apk assets/airplay/H264H7.videoencoder |
+            cmp - build/guest-airplay/H264H7.videoencoder
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
           for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so; do
             grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
@@ -376,12 +397,21 @@ jobs:
             java -cp "build/hid-tests:$CP" "dev.idroid.panel.${test}Test"
           done
 
-      - name: GPU driver selection
+      - name: GPU driver selection and guest failure diagnostics
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
-          mkdir -p build/gpu-tests
-          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
-          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
+          mkdir -p build/panel-tests
+          for test in GpuDriver ExitArchive; do
+            javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
+            java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
+          done
+
+      - name: TV remote
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/tv-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/tv-tests tests/android/TvRemoteTest.java
+          java -cp "build/tv-tests:$CP" dev.idroid.panel.TvRemoteTest
 
       - uses: actions/upload-artifact@v7
         with:

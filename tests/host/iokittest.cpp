@@ -29,6 +29,7 @@
 
 #include "../../kernel/aks.h"
 #include "../../kernel/battery.h"
+#include "../../kernel/carplay_touch.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
@@ -98,11 +99,15 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }  // namespace trap
 
 static bool g_test_mac = false;
+static bool g_test_tv = false;
+static bool g_test_homeview = false;
 
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
-bool phone() { return !g_test_mac; }
+bool homeview() { return g_test_homeview; }
+bool tv() { return g_test_tv || homeview(); }
+bool phone() { return !g_test_mac && !tv(); }
 const Identity& get() {
   static Identity i;
   return i;
@@ -942,9 +947,50 @@ static void test_carplay_touch() {
   expect("rejected create cannot send", report(first), no_device);
   expect("create display touchscreen", create(first, descriptor), 0);
   expect("report before RegisterService", report(first), 0);
+  // A real reader lives in a separate process. Let it exit while the
+  // service is visible, then remove the producer before a new reader starts.
+  auto reader_sees = [](bool attached) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      alarm(5);
+      shm::reset_after_fork();
+      iokit::reset_after_fork();
+      strcpy(g_exe_path, "/usr/libexec/backboardd");
+      g_run_host_threads = true;
+      std::string buttons, display;
+      putCStr(buttons, "<dict><key>IONameMatch</key><string>buttons</string></dict>");
+      putCStr(display, "<dict><key>displayUUID</key><string>12345678-9abc-4000-8000-0123456789ab</string></dict>");
+      const auto service = ask_port(2873, mig::Kobj::kIoMain, 0, buttons);
+      if (service == ~0ull || hid_request(2862, mig::Kobj::kIoObject, service, 0x65737563).ret) _exit(2);
+      while ((ask_port(2873, mig::Kobj::kIoMain, 0, display) != ~0ull) != attached) usleep(1000);
+      _exit(0);
+    }
+    int status;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && status == 0;
+  };
+  expect("first reader publishes display", reader_sees(true), 1);
+  iokit::release_process(proc::self_pid() + 1);
+  expect("unrelated exit leaves display attached", report(first), 0);
+  iokit::release_process(proc::self_pid());
+  expect("dead producer loses report access", report(first), no_device);
+  expect("new reader retires disconnected display", reader_sees(false), 1);
   expect("terminate touchscreen", call_method(first, 1, {}, nullptr, 0, 0).ret, 0);
   expect("terminated touchscreen cannot send", report(first), no_device);
-  expect("recreate touchscreen", create(first, descriptor), 0);
+  // Two threads race to reuse the same terminated client. Only one
+  // Create may win; the other must see the already active source.
+  std::atomic<int> ready{0};
+  int32_t result[2];
+  auto reuse = [&](int slot) {
+    ++ready;
+    while (ready.load() < 2) sched_yield();
+    result[slot] = create(first, descriptor);
+  };
+  std::thread concurrent(reuse, 0);
+  reuse(1);
+  concurrent.join();
+  constexpr int32_t exclusive = static_cast<int32_t>(0xe00002c5);
+  expect("one concurrent Create on one client",
+         (!result[0] && result[1] == exclusive) || (!result[1] && result[0] == exclusive), 1);
   expect("replace touchscreen on a new connection", create(second, descriptor), 0);
   expect("replaced touchscreen cannot send", report(first), no_device);
   expect("close old producer", hid_request(2816, mig::Kobj::kIoConnect, first).ret, 0);
@@ -952,6 +998,50 @@ static void test_carplay_touch() {
   expect("close display producer", hid_request(2816, mig::Kobj::kIoConnect, second).ret, 0);
   expect("closed producer cannot send", report(second), no_device);
   g_exe_path[0] = 0;
+}
+
+// Stop a producer after it cleared the source but before the wake. A
+// reader already waiting on this word gets no further input to wake it.
+static void test_interrupted_carplay_detach() {
+  struct Shared {
+    shm::Lock lock;
+    carplay::TouchQueue queue;
+    std::atomic<uint32_t> ready, changed;
+  };
+  auto* s = shm::make<Shared>();
+  const int32_t owner = proc::self_pid();
+  const int source = s->queue.attach(owner);
+  pid_t child = fork();
+  if (child < 0) { expect("fork display producer", 0, 1); return; }
+  if (child == 0) {
+    shm::reset_after_fork();
+    if (!shm::wait(&s->ready, 0, 5'000'000'000)) _exit(1);
+    shm::Hold hold(s->lock);
+    s->queue.detach(source, [] { _exit(42); });
+    _exit(2);
+  }
+
+  bool notified = false;
+  std::thread reader([&] {
+    shm::wake_all(&s->ready);
+    while (!s->changed.load())
+      if (!shm::wait(&s->changed, 0, 5'000'000'000)) return;
+    notified = !s->queue.source;
+  });
+  int status;
+  expect("producer stopped at display wake", waitpid(child, &status, 0) == child &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 42, 1);
+  {
+    shm::Hold hold(s->lock);  // recover the producer's abandoned lock
+    auto wake = [&] { shm::wake_all(&s->changed); };
+    expect("source cleared before interruption", s->queue.source, 0);
+    expect("unrelated cleanup leaves wake pending", s->queue.release_process(owner + 1, wake), 0);
+    expect("reaper completes interrupted detach", s->queue.release_process(owner, wake), 1);
+    expect("second reap has no work", s->queue.release_process(owner, wake), 0);
+  }
+  reader.join();
+  expect("live display reader receives one detach", notified && s->changed.load() == 1, 1);
+  shm::free(s);
 }
 
 static void test_scaler_host_fallbacks() {
@@ -1858,6 +1948,40 @@ static void test_swap() {
   expect("swap asked: and is asked that way from then on", plain ? 1 : 0, 1);
 }
 
+// APFSExtendedSpaceInfo: AppleAPFSContainer selector 8 through io_connect_method_var_output, an
+// XML dictionary out of line keyed by the container's disk and each volume's BSD name.
+static void test_apfs_space_info() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleAPFSContainer</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  expect("find AppleAPFSContainer", node != ~0ull, 1);
+  if (node == ~0ull) return;
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open AppleAPFSContainer", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  auto call = [&](uint32_t selector, std::string* ool) {
+    std::string req;
+    put32(req, selector);
+    put32(req, 0);  // scalar inputs
+    put32(req, 0);  // inband input
+    put64(req, 0);  // ool_input
+    put64(req, 0);  // ool_input_size
+    put32(req, 0);  // inband output capacity
+    put32(req, 0);  // scalar outputs
+    return ask(2872, static_cast<uint32_t>(conn), req, nullptr, mig::Kobj::kIoConnect, nullptr, ool);
+  };
+  std::string ool;
+  expect("APFS space info", call(8, &ool), 0);
+  expect("APFS space info is XML", ool.rfind("<dict>", 0) == 0 && !ool.empty() && ool.back() == 0, 1);
+  expect("APFS space info keys the container's disk",
+         ool.find("<key>disk1</key>") != std::string::npos && ool.find("<key>Volume count</key>") != std::string::npos, 1);
+  expect("APFS space info has the Data volume",
+         ool.find("<key>disk1s2</key>") != std::string::npos && ool.find("<key>fs_used</key>") != std::string::npos, 1);
+  expect("APFS other selectors unsupported", call(9, &ool) != 0, 1);
+}
+
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
 // SpringBoard) answer the same DER set, sls = 3: a device without a passcode.
 static void test_keystore() {
@@ -1957,6 +2081,56 @@ static void test_surface_copyout() {
   expect("empty surface OOL reply does not touch destination", read_value(1, page), 0);
   munmap(mem, page * 2);
 }
+static void test_user_volume() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleAPFSContainer</string></dict>");
+  put32(type, 0);
+  const auto iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const auto node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const auto conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open APFS container", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  char request[504] = "apfsuuid";
+  strcpy(request + 56, "00000000-0000-4000-8000-000000000001");
+  auto create = [&] { return call_method(conn, 0, {}, request, sizeof request, 4); };
+  uint32_t index = 7;
+  auto role = [&] { return call_method(conn, 9, {}, &index, sizeof index, 2); };
+  expect("no extra User volume on phone", role().ret != 0, 1);
+  expect("phone cannot create guest volume", create().ret != 0, 1);
+  g_test_homeview = true;
+  request[56] = '/';
+  expect("reject malformed guest volume label", create().ret != 0, 1);
+  request[56] = '0';
+  auto reply = create();
+  expect("create guest volume", reply.ret, 0);
+  expect("guest volume index", inbandFrom(std::string(reply.payload.begin(), reply.payload.end())) ==
+                                    std::string(reinterpret_cast<char*>(&index), 4), 1);
+  reply = role();
+  expect("guest User role", inbandFrom(std::string(reply.payload.begin(), reply.payload.end())) ==
+                                 std::string("\x02\0", 2), 1);
+  expect("repeat guest volume request", create().ret, 0);
+  auto lookup = [](const std::string& name) {
+    std::string filter;
+    putCStr(filter, ("<dict><key>IONameMatch</key><string>" + name + "</string></dict>").c_str());
+    return ask_port(2873, mig::Kobj::kIoMain, 0, filter);
+  };
+  const auto volume = lookup(request + 56);
+  expect("find volume by persona name", volume != ~0ull, 1);
+  if (volume != ~0ull) {
+    std::string result, plane, path;
+    expect("read volume name", ask(2810, volume, {}, &result), 0);
+    expect("name round trip", cstrFrom(result) == request + 56 && lookup(cstrFrom(result)) == volume, 1);
+    putCStr(plane, "IOService");
+    expect("read guest path", ask(2826, volume, plane, &result), 0);
+    expect("path uses persona", cstrFrom(result) == std::string("IOService:/AppleAPFSContainer/") + (request + 56), 1);
+    putCStr(path, cstrFrom(result).c_str());
+    expect("path round trip", ask_port(2809, mig::Kobj::kIoMain, 0, path) == volume, 1);
+  }
+  request[56] = '1';
+  expect("preserve existing guest volume", create().ret != 0, 1);
+  g_test_homeview = false;
+}
+
 int main() {
   test_swap();
   const char* tmp = getenv("TMPDIR");
@@ -2075,6 +2249,16 @@ int main() {
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  Val guest = Val::dictOf({
+      {"name", Val("Guest")}, {"class", Val("AppleAPFSVolume")},
+      {"chain", Val::arrOf({Val("AppleAPFSVolume"), Val("IOService")})},
+      {"id", Val(24)}, {"planes", Val(1)},
+  });
+  Val apfs = Val::dictOf({
+      {"name", Val("AppleAPFSContainer")}, {"class", Val("AppleAPFSContainer")},
+      {"chain", Val::arrOf({Val("AppleAPFSContainer"), Val("IOService")})},
+      {"id", Val(23)}, {"planes", Val(1)}, {"children", Val::arrOf({guest})},
+  });
   Val keystore = Val::dictOf({
       {"name", Val("AppleKeyStore")},
       {"class", Val("AppleKeyStore")},
@@ -2095,6 +2279,17 @@ int main() {
       {"id", Val(13)}, {"planes", Val(1)}, {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  // The APFS layers on the partition, as fwprep builds a Mac's: scheme, synthesized disk1,
+  // container, one Data volume.
+  auto apfs_node = [](const char* cls, uint64_t id, Val props, Val kids) {
+    return Val::dictOf({{"name", Val(cls)}, {"class", Val(cls)}, {"chain", Val::arrOf({Val(cls), Val("IOService")})},
+                        {"id", Val(id)}, {"planes", Val(1)}, {"props", props}, {"children", kids}});
+  };
+  Val apfsScheme = apfs_node("AppleAPFSContainerScheme", 40, Val::dictOf({}), Val::arrOf({
+      apfs_node("AppleAPFSMedia", 41, Val::dictOf({{"BSD Name", Val("disk1")}, {"Whole", Val(true)}}), Val::arrOf({
+          apfs_node("AppleAPFSContainer", 42, Val::dictOf({}), Val::arrOf({
+              apfs_node("AppleAPFSVolume", 43, Val::dictOf({{"BSD Name", Val("disk1s2")}, {"RoleValue", Val(uint64_t{0x40})}}),
+                        Val::arrOf({}))}))}))}));
   // Legacy physical disk fixture without an IOBlockStorageDevice wrapper: size_disk()
   // inserts one so parent iteration from disk0s1 finds it and its child IOMedia size.
   Val containerMedia = Val::dictOf({
@@ -2102,7 +2297,7 @@ int main() {
       {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
       {"id", Val(16)}, {"planes", Val(1)},
       {"props", Val::dictOf({{"BSD Name", Val("disk0s1")}, {"Whole", Val(false)}, {"Size", Val(uint64_t{128} << 30)}})},
-      {"children", Val::arrOf({})},
+      {"children", Val::arrOf({apfsScheme})},
   });
   Val physicalDisk = Val::dictOf({
       {"name", Val("APPLE SSD")}, {"class", Val("IOMedia")},
@@ -2118,7 +2313,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk, hid_node("buttons", 22, 0x0C, 1), apfs})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -2319,7 +2514,10 @@ int main() {
 
   test_touch_startup();
   test_carplay_touch();
+  test_interrupted_carplay_detach();
   test_keystore();
+  test_user_volume();
+  test_apfs_space_info();
   test_aks_ref_key_dispatch();
 
   // Battery interest registration must succeed when the battery link is enabled even
@@ -2405,12 +2603,12 @@ int main() {
   auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask, uint64_t requested = 0) {
     std::string inband(0x2d0, '\0');
     memcpy(&inband[0], &requested, 8);  // timestamp 1: the presentation time asked for
-    memcpy(&inband[0x98], ids, 20);
+    memcpy(&inband[g_test_tv ? 0xd8 : 0x98], ids, 20);
     if (dst) {
       memcpy(&inband[0x11c], dst, 16);
       memcpy(&inband[0x14c], &mask, 4);
     } else {
-      inband.resize(0xac);  // short state: surface IDs only, no rectangles or mask
+      inband.resize(g_test_tv ? 0xec : 0xac);  // short state: surface IDs only, no rectangles or mask
     }
     std::string req;
     put32(req, 5);  // SwapEnd
@@ -2498,6 +2696,19 @@ int main() {
   expect("eventless SwapEnd pins the queued surface once",
          child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   g_test_mac = false;
+
+  // The short tvOS 24K312 state ends at 0xec. Its IDs start at 0xd8 even
+  // though it is smaller than the macOS state with the same ID offset.
+  child = fork();
+  if (child == 0) {
+    gpu::available = true;
+    g_test_tv = true;
+    const int start = iosurface::desktop_refs;
+    if (sendSwap(d_ids, nullptr, 0) || iosurface::desktop_refs != start + 1) _exit(1);
+    _exit(0);
+  }
+  expect("tvOS SwapEnd pins the shifted surface",
+         child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
 
   // Eventless swaps queued on show_swaps (e.g. macOS WindowServer with active GPU host)
   // drop superseded older eventless swaps and release their IOSurface holds immediately,
@@ -3617,6 +3828,97 @@ auto test_compass_motion = []() {
                child_media != ~0ull && conforms_to(child_media, "IOMedia"), 1);
       }
     }
+  }
+
+  // GPU utilization cache expiry & throttling regression tests (follow-up to #4055).
+  {
+    struct FakeKgsl {
+      const char* reply = nullptr;  // nullptr simulates failed open/read
+      int reads = 0;
+    };
+    auto fake_read = [](char* buf, size_t size, void* ctx) -> bool {
+      auto* k = static_cast<FakeKgsl*>(ctx);
+      ++k->reads;
+      if (!k->reply) return false;
+      snprintf(buf, size, "%s", k->reply);
+      return true;
+    };
+    constexpr uint64_t kMs = 1'000'000ULL;
+    constexpr uint64_t kSec = 1'000'000'000ULL;
+
+    iokit::GpuBusyState st{};
+    FakeKgsl kgsl{};
+
+    // Startup: no valid sample yet -> 0, and allow_sample=false never reads KGSL.
+    expect("gpu util startup non-sampling returns 0",
+           iokit::sample_gpu_utilization(st, 10 * kSec, false, fake_read, &kgsl), 0);
+    expect("gpu util non-sampling does not read KGSL", kgsl.reads, 0);
+
+    // Failed read at startup keeps 0.
+    expect("gpu util startup failed read returns 0",
+           iokit::sample_gpu_utilization(st, 10 * kSec, true, fake_read, &kgsl), 0);
+    expect("gpu util startup failed read attempted once", kgsl.reads, 1);
+
+    // 200 ms throttle suppresses second read within window.
+    kgsl.reply = "14 100\n";
+    expect("gpu util throttled read skips KGSL",
+           iokit::sample_gpu_utilization(st, 10 * kSec + 100 * kMs, true, fake_read, &kgsl), 0);
+    expect("gpu util throttled read did not increment reads", kgsl.reads, 1);
+
+    // Valid 14% sample after 200 ms.
+    const uint64_t t_valid = 10 * kSec + 250 * kMs;
+    expect("gpu util valid 14% sample",
+           iokit::sample_gpu_utilization(st, t_valid, true, fake_read, &kgsl), 14);
+    expect("gpu util valid read count", kgsl.reads, 2);
+
+    // Transient "0 0" within grace period preserves 14% without refreshing valid timestamp.
+    kgsl.reply = "0 0\n";
+    expect("gpu util transient 0 0 preserves 14% at +300ms",
+           iokit::sample_gpu_utilization(st, t_valid + 300 * kMs, true, fake_read, &kgsl), 14);
+    expect("gpu util transient 0 0 read count", kgsl.reads, 3);
+
+    // Malformed read at +600ms still preserves 14% within 1s grace period.
+    kgsl.reply = "garbage\n";
+    expect("gpu util malformed read preserves 14% at +600ms",
+           iokit::sample_gpu_utilization(st, t_valid + 600 * kMs, true, fake_read, &kgsl), 14);
+
+    // Failed read at +999ms still preserves 14%.
+    kgsl.reply = nullptr;
+    expect("gpu util failed read preserves 14% at +999ms",
+           iokit::sample_gpu_utilization(st, t_valid + 999 * kMs, true, fake_read, &kgsl), 14);
+
+    // Non-sampling read at +1000ms expires to 0 without opening KGSL.
+    const int reads_before_expire = kgsl.reads;
+    expect("gpu util non-sampling expires at +1000ms",
+           iokit::sample_gpu_utilization(st, t_valid + 1000 * kMs, false, fake_read, &kgsl), 0);
+    expect("gpu util non-sampling expiry does not read KGSL", kgsl.reads, reads_before_expire);
+
+    // Throttled sampling read at +1050ms (51ms after +999ms attempt) also expires to 0.
+    kgsl.reply = "99 100\n";
+    expect("gpu util throttled read also expires at +1050ms",
+           iokit::sample_gpu_utilization(st, t_valid + 1050 * kMs, true, fake_read, &kgsl), 0);
+    expect("gpu util throttled expiry does not read KGSL", kgsl.reads, reads_before_expire);
+
+    // Repeated "0 0" past expiry keeps reporting 0.
+    kgsl.reply = "0 0\n";
+    expect("gpu util repeated 0 0 past expiry returns 0",
+           iokit::sample_gpu_utilization(st, t_valid + 1300 * kMs, true, fake_read, &kgsl), 0);
+
+    // Fresh nonzero recovery immediately registers.
+    kgsl.reply = "37 100\n";
+    const uint64_t t_recover = t_valid + 1600 * kMs;
+    expect("gpu util fresh nonzero recovery",
+           iokit::sample_gpu_utilization(st, t_recover, true, fake_read, &kgsl), 37);
+
+    // Valid zero (busy=0, total>0) immediately drops to 0 without waiting for grace period.
+    kgsl.reply = "0 1000\n";
+    expect("gpu util valid zero drops immediately after load",
+           iokit::sample_gpu_utilization(st, t_recover + 250 * kMs, true, fake_read, &kgsl), 0);
+
+    // Clamping > 100% and rounding check.
+    kgsl.reply = "150 100\n";
+    expect("gpu util clamps to 100",
+           iokit::sample_gpu_utilization(st, t_recover + 500 * kMs, true, fake_read, &kgsl), 100);
   }
 
   std::string rm = std::string("rm -rf ") + root;

@@ -383,9 +383,16 @@ void release_slot(Proc& p) {
   p.cleanup_pending = false;
 }
 
+// Shared resources belong to the guest PID, not the reusable host PID
+// or task slot. A reaper repeats this cleanup if a process died in it.
+void release_process_state(int32_t pid) {
+  sysv_sem::release(pid);
+  iokit::release_process(pid);
+}
+
 void finish_cleanup(int slot, int task, int32_t pid) {
   // A reaping parent must see SEM_UNDO even if task destruction is deferred.
-  sysv_sem::release(pid);
+  release_process_state(pid);
   if (g_self != 0) {
     int32_t lost_initial = 0;
     Wakes w;  // the initial process's EVFILT_PROC watchers, if this finds it gone
@@ -403,7 +410,7 @@ void finish_cleanup(int slot, int task, int32_t pid) {
         return;
       }
     }
-    if (lost_initial) sysv_sem::release(lost_initial);
+    if (lost_initial) release_process_state(lost_initial);
     w.send();
   }
   // Serialize the handoff with in-flight cleanup and with other survivors.
@@ -1302,9 +1309,25 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
             char msg[384];
             int n = snprintf(msg, sizeof msg, "crashes=%u\nexact=%d\nculprit=%s\n",
                              crashes, exact ? 1 : 0, culprit[0] ? culprit : "unknown");
-            if (n > 0) (void)write(sfd, msg, static_cast<size_t>(n));
-            close(sfd);
-            rename(part_hp, final_hp);
+            bool ok = n > 0;
+            size_t total = ok ? std::min<size_t>(static_cast<size_t>(n), sizeof msg - 1) : 0;
+            size_t off = 0;
+            while (ok && off < total) {
+              ssize_t w = write(sfd, msg + off, total - off);
+              if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+              }
+              if (w == 0) {
+                ok = false;
+                break;
+              }
+              off += static_cast<size_t>(w);
+            }
+            if (close(sfd) != 0) ok = false;
+            if (ok) rename(part_hp, final_hp);
+            else unlink(part_hp);
           }
         }
       }
@@ -1468,7 +1491,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   // Publish the new thread port key after guest_signals_on_exec, which clears the old image's.
   __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread),
                    __ATOMIC_RELEASE);
-  threads::qos_nice_reset_self();
+  // libpthread learns this class at bsdthread_register and need never set it again.
+  // Initialize it only on exec so a later registration cannot replace an explicit policy.
+  threads::qos_nice_reset_self(qos_nice::main_class(spawned_as_app()));
 
   uint64_t lo, hi;
   auto stack = [&] { return loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port); };
@@ -1682,7 +1707,7 @@ void on_exit(int status) {
         handoff.bump();
       }
     }
-    if (lost_initial) sysv_sem::release(lost_initial);
+    if (lost_initial) release_process_state(lost_initial);
     for (int k = 0; k < count; ++k)
       finish_cleanup(pending[k].slot, pending[k].task, pending[k].pid);
     if (task >= 0) ipc::task_destroy(task, self().pid);
@@ -1692,7 +1717,7 @@ void on_exit(int status) {
   // Finish them before parking siblings that may still own those locks.
   shm::quiesce_others();
   // A sibling blocked in semop must not consume an adjustment as we exit.
-  if (g) sysv_sem::release(self_pid());
+  if (g) release_process_state(self_pid());
   if (g && g_self != 0) {
     Wakes w;
     {
@@ -1817,11 +1842,14 @@ bool is_early_shed_appex(const char* path) {
   if (appex == std::string_view::npos || is_webkit_helper(gp)) return false;
   // macOS WallpaperAgent keeps these providers attached to the desktop and does
   // not request them again after a kill, leaving a gray desktop; Wallpaper.appex
-  // is the interactive System Settings Wallpaper pane. Give them the interactive
+  // is the interactive System Settings Wallpaper pane. On iOS,
+  // PhotosPosterProvider.appex serves interactive photo-wallpaper selection and
+  // editing as well as active custom photo wallpapers. Give them the interactive
   // extension threshold even during a burst of widget launches.
   if (gp.starts_with("/System/Library/ExtensionKit/Extensions/Wallpaper.appex/") ||
       gp.starts_with("/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/") ||
-      gp.starts_with("/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/"))
+      gp.starts_with("/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/") ||
+      gp.starts_with("/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/"))
     return false;
   const size_t slash = gp.rfind('/', appex);
   const std::string_view bundle =
@@ -3249,7 +3277,7 @@ uint32_t persona_of_pid(int32_t pid) {
   Proc* p = by_pid(pid);
   if (!p) return kNoPersona;
   if (p->persona == kNoPersona)
-    return identity::watch() ? kSystemPersona : kDefaultPersona;
+    return (identity::watch() || identity::tv()) ? kSystemPersona : kDefaultPersona;
   return p->persona;
 }
 uint32_t raw_persona() { return g ? __atomic_load_n(&self().persona, __ATOMIC_RELAXED) : kNoPersona; }
