@@ -1863,6 +1863,69 @@ rw_das_policy_mnp_should_override(const char *desc, bool is_sync_activity)
 }
 
 static inline bool
+rw_drive_ident_has_prefix(const char *ident, const char *prefix, bool need_suffix)
+{
+	size_t plen = strlen(prefix);
+	const char *p = ident;
+	while ((p = strstr(p, prefix)) != NULL) {
+		bool start_ok = (p == ident || p[-1] == ':' || p[-1] == '.' ||
+		                 p[-1] == '/' || p[-1] == ' ');
+		if (start_ok) {
+			char next = p[plen];
+			if (need_suffix) {
+				if (next != '\0' && next != ':' && next != ' ') {
+					return true;
+				}
+			} else {
+				if (next == '\0' || next == '.' || next == ':' || next == '-') {
+					return true;
+				}
+			}
+		}
+		p += 1;
+	}
+	return false;
+}
+
+static inline bool
+rw_drive_ident_is_non_sync_maint(const char *ident)
+{
+	if (strstr(ident, "analytics") != NULL ||
+	    strstr(ident, "Analytics") != NULL ||
+	    strstr(ident, "telemetry") != NULL ||
+	    strstr(ident, "Telemetry") != NULL) {
+		return true;
+	}
+	const char *p = ident;
+	while ((p = strstr(p, ".gc")) != NULL) {
+		char next = p[3];
+		if (next == '\0' || next == '.' || next == ':' || next == '-' || next == ' ') {
+			return true;
+		}
+		p += 1;
+	}
+	return false;
+}
+
+static inline bool
+rw_bgst_is_drive_sync_id(const char *ident)
+{
+	if (ident == NULL || ident[0] == '\0') {
+		return false;
+	}
+	if (rw_drive_ident_is_non_sync_maint(ident)) {
+		return false;
+	}
+	return rw_drive_ident_has_prefix(ident, "com.apple.bird.", true) ||
+	       rw_drive_ident_has_prefix(ident, "com.apple.clouddocs.", true) ||
+	       rw_drive_ident_has_prefix(ident, "com.apple.CloudDocs.", true) ||
+	       rw_drive_ident_has_prefix(ident, "com.apple.fileproviderd.", true) ||
+	       rw_drive_ident_has_prefix(ident, "ckdiscretionaryd.com.apple.bird", false) ||
+	       rw_drive_ident_has_prefix(ident, "com.apple.CloudKit.", true) ||
+	       rw_drive_ident_has_prefix(ident, "com.apple.cloudkit.", true);
+}
+
+static inline bool
 rw_das_boot_time_should_override(const char *desc, const char *ident)
 {
 	if (desc == NULL || ident == NULL || desc[0] == '\0' || ident[0] == '\0') {
@@ -1871,15 +1934,7 @@ rw_das_boot_time_should_override(const char *desc, const char *ident)
 	if (strstr(desc, "MNP") == NULL || strstr(desc, "Minimum seconds after boot") == NULL) {
 		return false;
 	}
-	return strstr(ident, "com.apple.bird.configuration-server-update") != NULL ||
-	       strstr(ident, "com.apple.bird.reschedule-suspended-needs-upload-items") != NULL ||
-	       strstr(ident, "com.apple.CloudKit.SyncEngine") != NULL ||
-	       strstr(ident, "com.apple.cloudkit.tokenregistration") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.throttling-retry") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.background-download") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.background-upload") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.auto-resume") != NULL ||
-	       strstr(ident, "ckdiscretionaryd.com.apple.bird") != NULL;
+	return rw_bgst_is_drive_sync_id(ident);
 }
 
 static inline bool
@@ -1926,23 +1981,6 @@ rw_bgst_is_photo_sync_id(const char *ident)
 	       strstr(ident, "photolibraryd") != NULL ||
 	       strstr(ident, "assetsd") != NULL ||
 	       strstr(ident, "com.apple.photos") != NULL;
-}
-
-static inline bool
-rw_bgst_is_drive_sync_id(const char *ident)
-{
-	if (ident == NULL || ident[0] == '\0') {
-		return false;
-	}
-	return strstr(ident, "com.apple.bird.configuration-server-update") != NULL ||
-	       strstr(ident, "com.apple.bird.reschedule-suspended-needs-upload-items") != NULL ||
-	       strstr(ident, "com.apple.CloudKit.SyncEngine") != NULL ||
-	       strstr(ident, "com.apple.cloudkit.tokenregistration") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.background-download") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.background-upload") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.auto-resume") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.throttling-retry") != NULL ||
-	       strstr(ident, "ckdiscretionaryd.com.apple.bird") != NULL;
 }
 
 static inline bool

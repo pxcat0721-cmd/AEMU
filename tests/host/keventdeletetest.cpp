@@ -12,11 +12,23 @@ namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
 ThreadHost* current_thread() { return nullptr; }
+int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
+  return pthread_create(t, attr, main, arg);
+}
+namespace shm {
+bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { return false; }
+}
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
-namespace trap { bool icmp_poll_err_is_readable(int) { return false; } }
+namespace trap {
+bool icmp_poll_err_is_readable(int) { return false; }
+bool necp_has_route_watch() { return false; }
+void necp_route_event() {}
+void necp_route_tick() {}
+}
 namespace proc {
 int32_t self_pid() { return 1; }
+std::atomic<uint32_t>* events_word() { return nullptr; }
 void unwatch_exit(ExitWatch*) {}
 bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 void post_signal(int32_t, int) {}
@@ -43,6 +55,7 @@ uint64_t set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie) {
   return 1;
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
+uint32_t trailer_size(uint64_t) { return 8; }
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t) {
   std::abort();
 }

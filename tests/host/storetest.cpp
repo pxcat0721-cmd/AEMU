@@ -1158,6 +1158,30 @@ static void test_dasd_coreduet_and_bgst_helpers() {
             "{MNP, 0.00, [{[Minimum seconds after boot]: Required:120.00, Observed:70.81},]}",
             "ckdiscretionaryd.com.apple.bird.21EFDB12F5F3A781"),
         "dasd overrides boot-time delay for ckdiscretionaryd bird activity");
+  check(rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.20},]}",
+            "501:com.apple.bird.sync-down:ABCD"),
+        "dasd overrides boot-time delay for prefixed bird sync-down");
+  check(rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:120.00, Observed:69.30},]}",
+            "com.apple.clouddocs.sync-down"),
+        "dasd overrides boot-time delay for clouddocs sync");
+  check(rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:120.00, Observed:69.35},]}",
+            "com.apple.CloudDocs.sync"),
+        "dasd overrides boot-time delay for CloudDocs sync");
+  check(rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:120.00, Observed:69.40},]}",
+            "com.apple.fileproviderd.domain-sync"),
+        "dasd overrides boot-time delay for fileproviderd domain-sync");
+  check(rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:120.00, Observed:69.45},]}",
+            "com.apple.CloudKit.pcs-fetch"),
+        "dasd overrides boot-time delay for CloudKit pcs-fetch");
+  check(rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:120.00, Observed:69.50},]}",
+            "com.apple.cloudkit.zone-sync"),
+        "dasd overrides boot-time delay for cloudkit zone-sync");
   check(!rw_das_boot_time_should_override(
             "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.01},]}",
             "com.apple.bird.analytics-report"),
@@ -1166,6 +1190,18 @@ static void test_dasd_coreduet_and_bgst_helpers() {
             "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.05},]}",
             "com.apple.bird.stage.gc"),
         "dasd preserves boot-time delay for bird stage gc");
+  check(!rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.05},]}",
+            "com.apple.birdhouse.sync"),
+        "dasd preserves boot-time delay for unrelated bird-prefix lookalike");
+  check(!rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.05},]}",
+            "com.apple.cloudkitd.sync"),
+        "dasd preserves boot-time delay for unrelated cloudkit lookalike");
+  check(!rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.05},]}",
+            "ckdiscretionaryd.com.apple.birdhouse"),
+        "dasd preserves boot-time delay for ckdiscretionaryd lookalike");
   check(rw_cfg_http_should_retry(0L), "cfg retry on http=0");
   check(rw_cfg_http_should_retry(502L), "cfg retry on http=502");
   check(rw_cfg_http_should_retry(503L), "cfg retry on http=503");
@@ -1204,20 +1240,56 @@ static void test_dasd_coreduet_and_bgst_helpers() {
         "BGST matches bird config update");
   check(rw_bgst_is_drive_sync_id("com.apple.bird.reschedule-suspended-needs-upload-items"),
         "BGST matches bird upload reschedule");
+  check(rw_bgst_is_drive_sync_id("com.apple.bird.sync-down"),
+        "BGST matches general bird sync-down");
+  check(rw_bgst_is_drive_sync_id("501:com.apple.bird.apply-changes:99"),
+        "BGST matches colon-prefixed bird activity");
+  check(rw_bgst_is_drive_sync_id("com.apple.clouddocs.zone-catchup"),
+        "BGST matches com.apple.clouddocs. activity");
+  check(rw_bgst_is_drive_sync_id("com.apple.CloudDocs.sync"),
+        "BGST matches com.apple.CloudDocs. activity");
   check(rw_bgst_is_drive_sync_id("com.apple.CloudKit.SyncEngine.30BD3801.sync"),
         "BGST matches CloudKit SyncEngine");
+  check(rw_bgst_is_drive_sync_id("com.apple.CloudKit.pcs-sync"),
+        "BGST matches general CloudKit activity");
   check(rw_bgst_is_drive_sync_id("com.apple.cloudkit.tokenregistration"),
         "BGST matches cloudkit tokenregistration");
+  check(rw_bgst_is_drive_sync_id("com.apple.cloudkit.zone-sync"),
+        "BGST matches general cloudkit activity");
   check(rw_bgst_is_drive_sync_id("com.apple.fileproviderd.background-download"),
         "BGST matches fileproviderd background-download");
   check(rw_bgst_is_drive_sync_id("com.apple.fileproviderd.auto-resume"),
         "BGST matches fileproviderd auto-resume");
+  check(rw_bgst_is_drive_sync_id("com.apple.fileproviderd.sync-domain"),
+        "BGST matches general fileproviderd activity");
+  check(rw_bgst_is_drive_sync_id("ckdiscretionaryd.com.apple.bird"),
+        "BGST matches exact ckdiscretionaryd.com.apple.bird");
   check(rw_bgst_is_drive_sync_id("ckdiscretionaryd.com.apple.bird.21EFDB12F5F3A781"),
         "BGST matches ckdiscretionaryd bird activity");
   check(!rw_bgst_is_drive_sync_id("com.apple.bird.analytics-report"),
         "BGST ignores bird analytics-report");
+  check(!rw_bgst_is_drive_sync_id("com.apple.bird.telemetry-upload"),
+        "BGST ignores bird telemetry");
   check(!rw_bgst_is_drive_sync_id("com.apple.bird.stage.gc"),
         "BGST ignores bird stage.gc");
+  check(!rw_bgst_is_drive_sync_id("com.apple.bird."),
+        "BGST ignores bare trailing-dot bird prefix");
+  check(!rw_bgst_is_drive_sync_id("com.apple.birdhouse"),
+        "BGST ignores unrelated com.apple.birdhouse");
+  check(!rw_bgst_is_drive_sync_id("com.apple.birdhouse.sync"),
+        "BGST ignores unrelated com.apple.birdhouse.sync");
+  check(!rw_bgst_is_drive_sync_id("evilcom.apple.bird.sync"),
+        "BGST ignores non-boundary bird prefix");
+  check(!rw_bgst_is_drive_sync_id("com.apple.clouddocuments.sync"),
+        "BGST ignores unrelated clouddocuments prefix");
+  check(!rw_bgst_is_drive_sync_id("com.apple.fileproviderdaemon.sync"),
+        "BGST ignores unrelated fileproviderdaemon prefix");
+  check(!rw_bgst_is_drive_sync_id("com.apple.cloudkitd.sync"),
+        "BGST ignores unrelated cloudkitd prefix");
+  check(!rw_bgst_is_drive_sync_id("ckdiscretionaryd.com.apple.birdhouse"),
+        "BGST ignores ckdiscretionaryd birdhouse lookalike");
+  check(!rw_bgst_is_drive_sync_id("com.apple.backupd.sync"),
+        "BGST ignores unrelated backupd task");
   check(rw_bgst_is_sync_id("com.apple.cloudphotod.sync.discretionary"),
         "BGST sync matches photo task");
   check(rw_bgst_is_sync_id("com.apple.fileproviderd.throttling-retry"),

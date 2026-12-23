@@ -174,6 +174,8 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member, uint64_t key) {
   return true;
 }
 
+uint32_t trailer_size(uint64_t) { return 8; }
+
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t cap,
                       uint32_t* out_size, uint32_t* out_member, bool* out_more, uint64_t key) {
   if (key && key != ready_hook_key(name)) {
@@ -210,8 +212,9 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t ca
 
 namespace kevent {
 
-// Keep layout compact: the active-list fields fit into existing padding holes.
-static_assert(sizeof(Knote) == 200, "Knote must not grow");
+// Keep layout compact: the active-list fields fit into existing padding holes, and
+// EVFILT_VNODE fields add 40 bytes.
+static_assert(sizeof(Knote) == 240, "Knote must not grow");
 static_assert(sizeof(Kq) == 56, "Kq must not grow");
 
 namespace {

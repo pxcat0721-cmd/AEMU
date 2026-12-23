@@ -614,7 +614,7 @@ func TestPrepareDataStoreAndAPNsPaths(t *testing.T) {
 	oldMask := syscall.Umask(0o077)
 	defer syscall.Umask(oldMask)
 
-	if err := prepareData(root, "", false, "no"); err != nil {
+	if err := prepareData(root, "", false, ""); err != nil {
 		t.Fatalf("prepareData: %v", err)
 	}
 
@@ -655,7 +655,7 @@ func TestPrepareDataStoreAndAPNsPaths(t *testing.T) {
 	if err := os.WriteFile(cdpdPath, []byte("0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := prepareData(root, "", false, "no"); err != nil {
+	if err := prepareData(root, "", false, ""); err != nil {
 		t.Fatalf("second prepareData: %v", err)
 	}
 	if b, err := os.ReadFile(aniURLPath); err != nil || string(b) != "http://10.0.0.2:6969\n" {

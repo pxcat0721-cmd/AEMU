@@ -374,6 +374,7 @@ bool peek(uint32_t, uint32_t*, uint32_t*, uint64_t key) {
   }
   return message && (!key || key == receiver_key);
 }
+uint32_t trailer_size(uint64_t) { return 8; }
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool* more,
                       uint64_t key) {
   if (more) *more = false;

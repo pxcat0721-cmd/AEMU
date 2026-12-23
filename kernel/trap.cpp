@@ -24,15 +24,20 @@ namespace {
 // memory, which is this process's memory).
 void log_frames(int tid, const ucontext_t* uc) {
   char buf[1024];
+  constexpr int kCap = static_cast<int>(sizeof buf) - 1;
   int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)uc->uc_mcontext.pc,
                    (unsigned long long)uc->uc_mcontext.regs[30]);
+  if (n < 0) n = 0;
+  else if (n > kCap) n = kCap;
   uint64_t fp = uc->uc_mcontext.regs[29];
   for (int i = 0; i < 24 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
     uint64_t f[2];
     memcpy(f, reinterpret_cast<void*>(fp), 16);
     if (f[1] == 0) break;
-    n += snprintf(buf + n, sizeof buf - n, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
-    if (n >= static_cast<int>(sizeof buf) - 24 || f[0] <= fp) break;
+    int wrote = snprintf(buf + n, sizeof buf - n, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
+    if (wrote < 0) break;
+    n = wrote >= kCap - n ? kCap : n + wrote;
+    if (n >= kCap - 24 || f[0] <= fp) break;
     fp = f[0];
   }
   logf("%s", buf);
@@ -131,7 +136,63 @@ static void call(ucontext_t* uc) {
     }
     return;
   }
+  const bool post_trunc_armed =
+      __builtin_expect(darwin::g_fpd_post_trunc_left.load(std::memory_order_relaxed) > 0, 0);
   Sys r = bsd(c, n, a);
+  if (__builtin_expect(post_trunc_armed, 0)) {
+    bool interesting = false;
+    switch (n) {
+      case gen::B_read: case gen::B_read_nocancel:
+      case gen::B_write: case gen::B_write_nocancel:
+      case gen::B_pread: case gen::B_pread_nocancel:
+      case gen::B_pwrite: case gen::B_pwrite_nocancel:
+      case gen::B_readv: case gen::B_readv_nocancel:
+      case gen::B_writev: case gen::B_writev_nocancel:
+      case gen::B_preadv: case gen::B_preadv_nocancel:
+      case gen::B_pwritev: case gen::B_pwritev_nocancel:
+      case gen::B_guarded_write_np: case gen::B_guarded_pwrite_np: case gen::B_guarded_writev_np:
+      case gen::B_open: case gen::B_open_nocancel:
+      case gen::B_openat: case gen::B_openat_nocancel:
+      case gen::B_open_dprotected_np: case gen::B_openat_dprotected_np:
+      case gen::B_guarded_open_np: case gen::B_guarded_open_dprotected_np:
+      case gen::B_openbyid_np:
+      case gen::B_close: case gen::B_close_nocancel: case gen::B_guarded_close_np:
+      case gen::B_fcntl: case gen::B_fcntl_nocancel:
+      case gen::B_fsctl: case gen::B_ffsctl:
+      case gen::B_ftruncate: case gen::B_truncate:
+      case gen::B_rename: case gen::B_renameat: case gen::B_renameatx_np:
+      case gen::B_unlink: case gen::B_unlinkat: case gen::B_delete: case gen::B_rmdir:
+      case gen::B_clonefileat: case gen::B_fclonefileat:
+      case gen::B_exchangedata: case gen::B_copyfile:
+      case gen::B_setxattr: case gen::B_fsetxattr:
+      case gen::B_getxattr: case gen::B_fgetxattr:
+      case gen::B_removexattr: case gen::B_fremovexattr:
+      case gen::B_listxattr: case gen::B_flistxattr:
+      case gen::B_chflags: case gen::B_fchflags:
+      case gen::B_getattrlist: case gen::B_fgetattrlist: case gen::B_getattrlistat:
+      case gen::B_getattrlistbulk:
+      case gen::B_setattrlist: case gen::B_fsetattrlist: case gen::B_setattrlistat:
+      case gen::B_stat64: case gen::B_fstat64: case gen::B_lstat64: case gen::B_fstatat64:
+      case gen::B_lseek: case gen::B_fsync: case gen::B_fsync_nocancel:
+      case gen::B_fchmod: case gen::B_fchown:
+        interesting = true;
+        break;
+      default:
+        break;
+    }
+    if (interesting) {
+      uint32_t cur = darwin::g_fpd_post_trunc_left.load(std::memory_order_relaxed);
+      while (cur > 0 &&
+             !darwin::g_fpd_post_trunc_left.compare_exchange_weak(cur, cur - 1,
+                                                                  std::memory_order_relaxed)) {}
+      if (cur > 0) {
+        logf("ikernel: fpd post_trunc #%u %s(%#llx,%#llx,%#llx,%#llx) = %s%#llx",
+             17u - cur, bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
+             (unsigned long long)a[2], (unsigned long long)a[3], r.err ? "errno " : "",
+             (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
+      }
+    }
+  }
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",
@@ -146,6 +207,14 @@ static void call(ucontext_t* uc) {
         case gen::B_pwrite: case gen::B_pwrite_nocancel:
         case gen::B_readv: case gen::B_readv_nocancel:
         case gen::B_writev: case gen::B_writev_nocancel:
+        case gen::B_preadv: case gen::B_preadv_nocancel:
+        case gen::B_pwritev: case gen::B_pwritev_nocancel:
+        case gen::B_guarded_write_np:
+        case gen::B_guarded_pwrite_np:
+        case gen::B_guarded_writev_np:
+        case gen::B_fcntl: case gen::B_fcntl_nocancel:
+        case gen::B_truncate: case gen::B_ftruncate:
+        case gen::B_clonefileat: case gen::B_fclonefileat:
         case gen::B_wait4: case gen::B_wait4_nocancel:
         case gen::B_waitid: case gen::B_waitid_nocancel:
         case gen::B_accept: case gen::B_accept_nocancel:

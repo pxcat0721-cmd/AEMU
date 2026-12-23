@@ -6247,7 +6247,8 @@ rw_fp_log_sql_prep(const char *fn, const char *zSql, int nByte)
 	char sqlbuf[1536];
 	const char *sql = zSql;
 	if (nByte >= 0) {
-		size_t cp = (size_t)nByte < sizeof(sqlbuf) - 1u ? (size_t)nByte : sizeof(sqlbuf) - 1u;
+		size_t lim = (size_t)nByte < sizeof(sqlbuf) - 1u ? (size_t)nByte : sizeof(sqlbuf) - 1u;
+		size_t cp = strnlen(zSql, lim);
 		memcpy(sqlbuf, zSql, cp);
 		sqlbuf[cp] = '\0';
 		sql = sqlbuf;
@@ -6391,16 +6392,18 @@ rw_fp_interpose_sqlite3_bind_null(sqlite3_stmt *stmt, int idx)
 static int
 rw_fp_interpose_sqlite3_bind_value(sqlite3_stmt *stmt, int idx, const sqlite3_value *val)
 {
-	int64_t iv = -999999LL;
-	if (val != NULL) {
-		int vt = sqlite3_value_type((sqlite3_value *)val);
-		if (vt == SQLITE_INTEGER) {
-			iv = (int64_t)sqlite3_value_int64((sqlite3_value *)val);
-		} else {
-			iv = -(int64_t)(1000 + vt);
+	if (g_is_fileproviderd) {
+		int64_t iv = -999999LL;
+		if (val != NULL) {
+			int vt = sqlite3_value_type((sqlite3_value *)val);
+			if (vt == SQLITE_INTEGER) {
+				iv = (int64_t)sqlite3_value_int64((sqlite3_value *)val);
+			} else {
+				iv = -(int64_t)(1000 + vt);
+			}
 		}
+		rw_fp_log_sql_evict_bind("bind_val", stmt, idx, iv);
 	}
-	rw_fp_log_sql_evict_bind("bind_val", stmt, idx, iv);
 	return sqlite3_bind_value(stmt, idx, val);
 }
 
@@ -6414,7 +6417,9 @@ rw_fp_interpose_sqlite3_step(sqlite3_stmt *stmt)
 static int
 rw_fp_interpose_sqlite3_finalize(sqlite3_stmt *stmt)
 {
-	rw_fp_stmt_untrack(stmt);
+	if (g_is_fileproviderd) {
+		rw_fp_stmt_untrack(stmt);
+	}
 	return sqlite3_finalize(stmt);
 }
 

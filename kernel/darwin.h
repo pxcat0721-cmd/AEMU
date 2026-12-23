@@ -2,6 +2,7 @@
 
 // Darwin ABI values the kernel speaks to the guest, and conversions from Linux's.
 #pragma once
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <time.h>
@@ -12,11 +13,12 @@ namespace idroid::darwin {
 enum : int {
   EPERM_ = 1, ENOENT_ = 2, ESRCH_ = 3, EINTR_ = 4, EIO_ = 5, EBADF_ = 9, ECHILD_ = 10,
   EDEADLK_ = 11, ENOMEM_ = 12, EACCES_ = 13, EFAULT_ = 14, EBUSY_ = 16, EEXIST_ = 17, EXDEV_ = 18,
-  ENODEV_ = 19, ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25, ENOSPC_ = 28,
+  ENODEV_ = 19, ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25,
+  EFBIG_ = 27, ENOSPC_ = 28,
   ESPIPE_ = 29, EROFS_ = 30, EPIPE_ = 32, ERANGE_ = 34, EAGAIN_ = 35, EINPROGRESS_ = 36,
   EALREADY_ = 37, ENOTSOCK_ = 38, ENOPROTOOPT_ = 42, EPROTONOSUPPORT_ = 43,
   ENOTSUP_ = 45, EAFNOSUPPORT_ = 47, EADDRNOTAVAIL_ = 49, ETIMEDOUT_ = 60,
-  ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ENOLCK_ = 77,
+  ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ESTALE_ = 70, ENOLCK_ = 77,
   ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, ENOATTR_ = 93, EOPNOTSUPP_ = 102,
   EOWNERDEAD_ = 105,
   ENOTCAPABLE_ = 107,
@@ -148,15 +150,28 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 // On macOS, tracking a document assigns it an ID unless a safe save supplies
 // the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.
+inline constexpr uint32_t UF_IMMUTABLE_ = 0x2;
 inline constexpr uint32_t UF_COMPRESSED_ = 0x20;
 inline constexpr uint32_t UF_TRACKED_ = 0x40;
 inline constexpr uint32_t SF_DATALESS_ = 0x40000000u;
 inline constexpr char kDecmpfsAttr[] = "user.com.apple.decmpfs";
+inline constexpr char kPurgeableAttr[] = "user.idroid.purgeable";
 inline constexpr uint32_t kDecmpfsMagic = 0x636d7066u;           // 'fpmc'
 inline constexpr uint32_t kDecmpfsDatalessType = 0x80000001u;    // DATALESS_CMPFS_TYPE
 inline constexpr uint32_t kDecmpfsDatalessPkgType = 0x80000002u; // DATALESS_PKG_CMPFS_TYPE
 inline constexpr size_t kDecmpfsHdrSize = 16;
 inline constexpr size_t kDecmpfsMaxSize = 3802;                  // 0xeda (DECMPFS_MAX_SIZE)
+// APFS write generation count (ATTR_CMN_GEN_COUNT): reflects content changes (mtime + logical
+// size), excluding Linux st_ctim bumps from metadata-only operations.
+inline uint32_t write_gen_count(int64_t mtime_sec, int64_t mtime_nsec, int64_t size) {
+  uint64_t mix = static_cast<uint64_t>(mtime_sec) * 1000000007ULL ^
+                 static_cast<uint64_t>(mtime_nsec) ^
+                 (static_cast<uint64_t>(size) * 2654435761ULL);
+  uint32_t gen = static_cast<uint32_t>(mix ^ (mix >> 32));
+  return gen ? gen : 1u;
+}
+// Armed by B_ftruncate clear_dl in fileproviderd to log the next 16 VFS syscalls.
+inline std::atomic<uint32_t> g_fpd_post_trunc_left{0};
 int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len);
 // When flags contains UF_COMPRESSED_ and a valid dataless com.apple.decmpfs attribute is present,
 // synthesizes SF_DATALESS_ into *flags and (for regular type 0x80000001 files) writes the logical

@@ -41,9 +41,12 @@ enum : uint8_t {  // right types carried by messages (as the receiver sees them)
 };
 
 constexpr uint32_t kDead = UINT32_MAX;
-// XNU's MACH_PORT_QLIMIT_DEFAULT and MACH_PORT_QLIMIT_MAX. Clients raise the limit relative to
-// the default (CoreMedia's FigRPC server ports: current + 10), so a default at the maximum fails.
-constexpr uint32_t kDefaultQlimit = 5;
+// XNU MACH_PORT_QLIMIT_DEFAULT is 5; keep kDefaultQlimit=1024 for internal
+// queue capacity so existing ports that never raise qlimit do not block,
+// while reporting 5 to callers that read-modify-write MACH_PORT_LIMITS_INFO
+// (e.g. CoreMedia FigRPCRemoteClient for HEIC VTDecompressionSessionRemote).
+constexpr uint32_t kReportedDefaultQlimit = 5;
+constexpr uint32_t kDefaultQlimit = 1024;
 constexpr uint32_t kMaxQlimit = 1024;
 
 struct Desc {
@@ -62,14 +65,14 @@ struct Desc {
 
 struct Msg {
   Msg* next;
-  uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
-  Desc* descs;
   uint32_t bits;
   uint32_t id;
   uint32_t reply_port;
   uint32_t voucher_port;
   uint32_t dest_send_port;  // destination port whose srights ref this message owns (0 if none)
   uint32_t ndesc;
+  uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
+  Desc* descs;
   uint32_t body_len;
   int32_t sender_pid;
   uint32_t sender_uid, sender_gid;    // effective, at send time
@@ -1058,6 +1061,7 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
   const uint8_t* b = m->body_ptr();
   if (!b || !m->body_len) return;
   char out[4200];
+  constexpr int kCap = static_cast<int>(sizeof out) - 1;
   int n = 0;
   uint32_t run = 0;
   const int kStop = getenv("IDROID_LONG_STRINGS") ? 4100 : 180;
@@ -1069,8 +1073,10 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
       uint32_t end = pr ? i + 1 : i;
       if (run >= 5) {
         uint32_t len = run < 60 ? run : 60;
-        n += snprintf(out + n, sizeof out - n, "%s%.*s", n ? "|" : "", static_cast<int>(len),
-                      reinterpret_cast<const char*>(b + end - run));
+        int wrote = snprintf(out + n, sizeof out - n, "%s%.*s", n ? "|" : "", static_cast<int>(len),
+                             reinterpret_cast<const char*>(b + end - run));
+        if (wrote < 0) break;
+        n = wrote >= kCap - n ? kCap : n + wrote;
         // An XPC dictionary key followed by an integer value (int64 0x3000, uint64
         // 0x4000): show the value, error codes travel this way.
         uint32_t v = (end + 4) & ~3u, type = 0;
@@ -1078,7 +1084,9 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
         if ((type == 0x3000 || type == 0x4000) && n < kStop) {
           int64_t val;
           memcpy(&val, b + v + 4, 8);
-          n += snprintf(out + n, sizeof out - n, "=%lld", static_cast<long long>(val));
+          wrote = snprintf(out + n, sizeof out - n, "=%lld", static_cast<long long>(val));
+          if (wrote < 0) break;
+          n = wrote >= kCap - n ? kCap : n + wrote;
         }
       }
       run = 0;
@@ -1935,7 +1943,7 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
     }
   }
   if (m->body_len && idroid_guest_write(p, m->body_ptr(), m->body_len) != 0) return fail();
-  uint8_t tr[68];
+  uint8_t tr[68] = {};
   uint32_t tsize = trailer_size(options);
   fill_trailer(tr, m, tsize, meta.seqno, meta.context);
   if (tsize && idroid_guest_write(out + meta.size, tr, tsize) != 0) return fail();
@@ -1960,7 +1968,12 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
         while (j < 40 && q[j] >= 0x20 && q[j] < 0x7f) h[k++] = static_cast<char>(q[j++]);
         h[k++] = ' ';
         j = (j + 4) & ~3u;
-        for (uint32_t z = 0; z < 16 && i + j + z < m->body_len; ++z) k += snprintf(h + k, sizeof h - k, "%02x", q[j + z]);
+        constexpr int kHCap = static_cast<int>(sizeof h) - 1;
+        for (uint32_t z = 0; z < 16 && i + j + z < m->body_len && k < kHCap; ++z) {
+          int wrote = snprintf(h + k, sizeof h - k, "%02x", q[j + z]);
+          if (wrote < 0) break;
+          k = wrote >= kHCap - k ? kHCap : k + wrote;
+        }
         h[k] = 0;
         logf("    xpc %s", h);
         i += 5;
@@ -3949,8 +3962,8 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
   uint32_t n = 1;
   Port& p = g->ports[e->port == kDead ? 0 : e->port];
   const int32_t ql = static_cast<int32_t>(
-      e->port == kDead ? kDefaultQlimit
-                       : (p.qlimit_explicit ? p.qlimit : kDefaultQlimit));
+      e->port == kDead ? kReportedDefaultQlimit
+                       : (p.qlimit_explicit ? p.qlimit : kReportedDefaultQlimit));
   switch (flavor) {
     case 1: out[0] = ql; break;
     case 2:
@@ -3976,7 +3989,7 @@ int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint
     const uint32_t ql = static_cast<uint32_t>(info[0]);
     if (ql > kMaxQlimit) return 18;  // KERN_INVALID_VALUE
     Port& p = g->ports[e->port];
-    if (!p.qlimit_explicit && ql == kDefaultQlimit) return 0;
+    if (!p.qlimit_explicit && ql == kReportedDefaultQlimit) return 0;
     const uint32_t prev = p.qlimit;
     p.qlimit = ql;
     p.qlimit_explicit = true;
@@ -4388,6 +4401,11 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name, uint64_t key) {
     *member_name = idx ? name_of(idx) : name;
   }
   return true;
+}
+
+uint32_t trailer_size(uint64_t options) {
+  static const uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
+  return kSizes[(options >> 24) & 7];
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size,

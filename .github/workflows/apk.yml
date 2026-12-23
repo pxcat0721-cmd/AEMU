@@ -67,7 +67,7 @@ jobs:
       # key as a changed one is. Not scripts/gpu-sources.sh: a change to it changes no source.
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
+          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-store.sh scripts/build-location.sh scripts/build-gpu.sh \
             gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle .github/workflows/apk.yml)
@@ -83,72 +83,56 @@ jobs:
   ios:
     needs: ios-kept
     if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    runs-on: xcode-27
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      # Assemble exact Xcode 27.2 iOS guest binaries & Metal bundles on Linux (avoids GitHub
-      # macOS arm64 runner capacity cancellations):
-      # - Upstream (2a991cbc) guest binaries, idroid-installd, idroid-location & Metal bundles
-      #   from tiann/iDroid beta APK (0 diff vs HEAD outside guest/store/).
-      # - guest/store Xcode 27.2 binaries from dgscyg/iDroid 626ea4c9 (0 diff vs HEAD guest/store/).
-      - name: Assemble Xcode 27.2 guest binaries and Metal bundles
+      - name: Xcode
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/upstream-beta.apk" \
-            https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
-          mkdir -p "$RUNNER_TEMP/up"
-          unzip -q "$RUNNER_TEMP/upstream-beta.apk" 'assets/*' -d "$RUNNER_TEMP/up"
-          UP="$RUNNER_TEMP/up/assets"
-          mkdir -p build/camera build/guest-audio build/guest-audio-mac build/guest-gamepad \
-            build/guest-installer/share build/guest-dns build/guest-location build/guest-store \
-            build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac
-          cp "$UP/camera/ISP.mediacapture" build/camera/
-          cp -R "$UP/audio/iDroidAudio.driver" build/guest-audio/
-          cp -R "$UP/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
-          cp -R "$UP/gamepad/GamepadOutput.plugin" build/guest-gamepad/
-          cp "$UP/daemons/idroid-dns" build/guest-dns/idroid-dns
-          cp "$UP/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
-          cp "$UP/daemons/idroid-location" build/guest-location/idroid-location
-          cp "$UP/daemons/idroid-installd" build/guest-installer/
-          cp "$UP/daemons/idroid-pkgclient" build/guest-installer/
-          cp "$UP/daemons/idroid-map-snapshot.dylib" build/guest-installer/
-          cp "$UP/daemons/idroid-sensors.dylib" build/guest-installer/
-          cp "$UP/daemons-mac/idroid-mac-input" build/guest-installer/
-          cp -R "$UP/share/Payload" build/guest-installer/share/
-          cp -R "$UP/gpu/reims-graphics.bundle" build/gpu/bundle/
-          cp -R "$UP/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
-          cp -R "$UP/gpu-mac/reims-graphics.bundle" build/gpu/bundle-mac/
-          curl -fsSL https://github.com/pxcat0721-cmd/iDroid/releases/download/guest-store-626ea4c9/guest-store-626ea4c9.tar.gz \
-            | tar -xz -C build/guest-store
-          chmod +x \
-            build/camera/ISP.mediacapture \
-            build/guest-audio/iDroidAudio.driver/iDroidAudio \
-            build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio \
-            build/guest-gamepad/GamepadOutput.plugin/GamepadOutput \
-            build/guest-dns/idroid-dns build/guest-dns/idroid-dns-mac \
-            build/guest-location/idroid-location \
-            build/guest-installer/idroid-installd \
-            build/guest-installer/idroid-pkgclient \
-            build/guest-installer/idroid-map-snapshot.dylib \
-            build/guest-installer/idroid-sensors.dylib \
-            build/guest-installer/idroid-mac-input \
-            build/guest-installer/share/Payload/Install.app/Install \
-            build/guest-installer/share/Payload/Install.app/PlugIns/Folder.appex/Folder \
-            build/guest-installer/share/Payload/Install.app/PlugIns/Share.appex/Share \
-            build/guest-store/redwood_anisetted \
-            build/guest-store/redwood_fpdec \
-            build/guest-store/redwood_bio_ctl \
-            build/guest-store/libidroid_store.dylib \
-            build/gpu/bundle/reims-graphics.bundle/reims-graphics \
-            build/gpu/bundle-watch/reims-graphics.bundle/reims-graphics \
-            build/gpu/bundle-mac/reims-graphics.bundle/Contents/MacOS/reims-graphics
-          ls -la build/guest-installer build/guest-store
+          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
+
+      # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
+      # themselves as well, so that a change to guest/ does not build them again.
+      - uses: actions/cache@v6
+        id: bundle
+        with:
+          path: |
+            build/gpu/bundle/reims-graphics.bundle
+            build/gpu/bundle-watch/reims-graphics.bundle
+            build/gpu/bundle-mac/reims-graphics.bundle
+          key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and location daemon
+        run: |
+          scripts/build-camera.sh
+          scripts/build-airplay.sh
+          scripts/build-audio.sh
+          scripts/build-gamepad.sh
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+          scripts/build-location.sh
+      - uses: actions/cache@v6
+        with:
+          path: |
+            work/src/apple-auth
+            work/src/mbedtls
+          key: store-src-${{ hashFiles('scripts/build-store.sh', 'guest/store/apple-auth-store-v1-md.patch') }}
+          restore-keys: store-src-
+      - name: Store, Anisette and FairPlay daemons (iOS)
+        run: scripts/build-store.sh
+      - name: Metal bundles
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          scripts/gpu-sources.sh reims-vgpu
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
 
       # One archive, which keeps the files' modes as they are: an artifact's files lose them.
       - name: Pack
         run: |
           mkdir -p build/ios
-          tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
+          tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
             guest-store guest-location \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
@@ -286,7 +270,7 @@ jobs:
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
+      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u

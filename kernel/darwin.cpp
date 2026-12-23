@@ -86,15 +86,12 @@ int open_flags_to_linux(int d, const char* host_path) {
   if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
   if (d & O_SYMLINK_) {
-    // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
-    // fail with EBADF when BrowserEngineKit marks a completed download syncable.
-    // Directories too, as XNU does: an O_PATH one lists nothing (getdents64 EBADF), and
-    // mkbom, which opens the folder it records with O_SYMLINK, wrote an empty BOM (so
-    // pkgbuild could build no package).
+    // O_SYMLINK opens a symlink itself as O_PATH|O_NOFOLLOW; regular files and directories
+    // must open normally so fchflags, ffsctl, fsetattrlist, f*xattr, and getdents64 work.
     // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
     l |= O_NOFOLLOW;
     struct stat st;
-    if (!host_path || lstat(host_path, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) l |= O_PATH;
+    if (host_path && lstat(host_path, &st) == 0 && S_ISLNK(st.st_mode)) l |= O_PATH;
   }
   return l;
 }
@@ -353,7 +350,17 @@ int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len) {
   }
   if (n < static_cast<ssize_t>(kDecmpfsHdrSize)) return false;
   if (validate_dataless_cmpfs_hdr(buf, static_cast<size_t>(n)) != 0) return false;
-  if (type_out) *type_out = read_le32(buf + 4);
+  uint32_t cmp_type = read_le32(buf + 4);
+  struct ::stat st{};
+  int sr = fd >= 0 ? fstat(fd, &st) : (follow ? ::stat(host_path, &st) : lstat(host_path, &st));
+  if (sr != 0) return false;
+  // iOS fileproviderd also writes DATALESS_CMPFS_TYPE (0x80000001) on dataless
+  // directories (mode 040700), not only DATALESS_PKG_CMPFS_TYPE (0x80000002).
+  // validate_dataless_cmpfs_hdr above already limits cmp_type to those two values.
+  if (!((S_ISREG(st.st_mode) && cmp_type == kDecmpfsDatalessType) || S_ISDIR(st.st_mode))) {
+    return false;
+  }
+  if (type_out) *type_out = cmp_type;
   if (size_out) *size_out = read_le64(buf + 8);
   return true;
 }
@@ -760,7 +767,10 @@ Owner default_owner(const char* host_path, int fd) {
     host_path = buf;
   }
   const size_t rl = path::root_len();
-  const char* p = (rl > 1 && strncmp(host_path, path::root(), rl) == 0) ? host_path + rl : host_path;
+  const char* p = (rl > 1 && strncmp(host_path, path::root(), rl) == 0 &&
+                   (host_path[rl] == '/' || !host_path[rl]))
+                      ? host_path + rl
+                      : host_path;
   // A Mac's /Applications is root:admin (and 775): the admin users install apps there.
   constexpr uint32_t kAdmin = 80;
   if (g_macos_ssv && (!strcmp(p, "/Applications") || !strcmp(p, "/Applications/")))
@@ -770,7 +780,7 @@ Owner default_owner(const char* host_path, int fd) {
       if (strncmp(s + 13, "mobile", 6) == 0 && (s[19] == 0 || s[19] == '/')) return user;
       if (strncmp(s + 13, "jb/var/mobile", 13) == 0 && (s[26] == 0 || s[26] == '/')) return user;
     } else if (s[1] == 'U' && strncmp(s, "/Users/", 7) == 0 && s[7] != 0 &&
-               strncmp(s + 7, "Shared", 6) != 0) {
+               !(strncmp(s + 7, "Shared", 6) == 0 && (s[13] == 0 || s[13] == '/'))) {
       return user;
     }
   }
@@ -917,9 +927,12 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   // WebKit counts a body once while its Blobs entry has at least one record link.
   if (!immutable && host_path && st.st_nlink && S_ISREG(st.st_mode)) {
     const size_t rl = path::root_len();
-    const char* rel = (rl > 1 && strncmp(host_path, path::root(), rl) == 0) ? host_path + rl : host_path;
+    const char* rel = (rl > 1 && strncmp(host_path, path::root(), rl) == 0 &&
+                       (host_path[rl] == '/' || !host_path[rl]))
+                          ? host_path + rl
+                          : host_path;
     for (const char* b = strchr(rel, 'B'); b; b = strchr(b + 1, 'B')) {
-      if (b > host_path && b[-1] == '/' && strncmp(b, "Blobs/.idroid/", 14) == 0) {
+      if (b > rel && b[-1] == '/' && strncmp(b, "Blobs/.idroid/", 14) == 0) {
         uint32_t links;
         ssize_t n = fd >= 0 ? fd_getxattr(fd, kBlobLinks, &links, sizeof links)
                             : lgetxattr(host_path, kBlobLinks, &links, sizeof links);

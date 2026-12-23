@@ -186,9 +186,16 @@ def positions(argv, i, count):
 def listen(path, seconds):
     """Writes what the speaker plays in the next `seconds` to a WAV file (silence where
     nothing plays, as the link sends samples only while there is sound)."""
+    s = socket.create_connection(("127.0.0.1", panel_port() + 1))
+    try:
+        _listen(s, path, seconds)
+    finally:
+        _close_socket(s)
+
+
+def _listen(s, path, seconds):
     import wave
 
-    s = socket.create_connection(("127.0.0.1", panel_port() + 1))
     magic, rate, channels, bits = struct.unpack("<4I", recv_exact(s, 16))
     if magic != AUDIO or bits not in (16, 32):
         sys.exit("not the audio link")
@@ -254,6 +261,21 @@ def main(argv):
         listen(argv[1], seconds)
         return
     s = socket.create_connection(("127.0.0.1", panel_port()))
+    try:
+        _run_panel(s, argv)
+    finally:
+        _close_socket(s)
+
+
+def _close_socket(s):
+    try:
+        s.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    s.close()
+
+
+def _run_panel(s, argv):
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     frames = Frames(s)
     frames.start()

@@ -901,6 +901,59 @@ static mig::ReplySpec call_method(uint64_t conn, uint32_t selector, const std::v
   return out;
 }
 
+// Exercise the IOHIDResource producer synchronously. As on the phone,
+// airplayd may send reports immediately after Create, before the reader opens.
+static void test_carplay_touch() {
+  constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
+  constexpr int32_t no_device = static_cast<int32_t>(0xe00002c0);
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>IOHIDResource</string></dict>");
+  auto node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+  expect("find IOHIDResource", node != ~0ull, 1);
+  if (node == ~0ull) return;
+  auto open = [&] { return ask_port(2862, mig::Kobj::kIoObject, node, std::string(4, 0)); };
+  auto first = open(), second = open();
+  expect("open separate HID producers", first != ~0ull && second != ~0ull && first != second, 1);
+  if (first == ~0ull || second == ~0ull) return;
+
+  // Two absolute contacts on a 1920x1080 display (carplaytouchtest.cpp).
+  constexpr char finger[] = "\x05\x0d\x09\x22\xa1\x02\x09\x38\x75\x08\x95\x01\x81\x02"
+                            "\x15\x00\x25\x01\x09\x33\x75\x01\x95\x01\x81\x02\x95\x07\x81\x03"
+                            "\x05\x01\x26\x80\x07\x09\x30\x75\x10\x95\x01\x81\x02\x26\x38\x04\x09\x31\x81\x02\xc0";
+  std::string descriptor = "\x05\x0d\x09\x04\xa1\x01";
+  for (int i = 0; i < 2; ++i) descriptor.append(finger, sizeof finger - 1);
+  descriptor += '\xc0';
+  auto create = [&](uint64_t conn, const std::string& desc) {
+    std::string props;
+    put32(props, 0xd3);
+    encode(Val::dictOf({{"Transport", Val("AirPlay")}, {"isCarPlayDevice", Val(true)},
+                        {"displayUUID", Val("12345678-9abc-4000-8000-0123456789ab")},
+                        {"ReportDescriptor", Val::data(desc)}}), true, props);
+    return call_method(conn, 0, {0}, props.data(), props.size(), 0).ret;
+  };
+  auto report = [](uint64_t conn) {
+    constexpr uint8_t down[] = {0, 1, 0xc0, 3, 0x1c, 2, 1, 0, 0, 0, 0, 0};
+    return call_method(conn, 2, {1234}, down, sizeof down, 0).ret;
+  };
+  strcpy(g_exe_path, "/private/tmp/airplayd");
+  expect("reject unrelated HID producer", create(first, descriptor), unsupported);
+  strcpy(g_exe_path, "/usr/libexec/airplayd");
+  expect("reject incomplete touchscreen", create(first, descriptor.substr(0, descriptor.size() - 1)), unsupported);
+  expect("rejected create cannot send", report(first), no_device);
+  expect("create display touchscreen", create(first, descriptor), 0);
+  expect("report before RegisterService", report(first), 0);
+  expect("terminate touchscreen", call_method(first, 1, {}, nullptr, 0, 0).ret, 0);
+  expect("terminated touchscreen cannot send", report(first), no_device);
+  expect("recreate touchscreen", create(first, descriptor), 0);
+  expect("replace touchscreen on a new connection", create(second, descriptor), 0);
+  expect("replaced touchscreen cannot send", report(first), no_device);
+  expect("close old producer", hid_request(2816, mig::Kobj::kIoConnect, first).ret, 0);
+  expect("replacement survives old close", report(second), 0);
+  expect("close display producer", hid_request(2816, mig::Kobj::kIoConnect, second).ret, 0);
+  expect("closed producer cannot send", report(second), no_device);
+  g_exe_path[0] = 0;
+}
+
 static void test_scaler_host_fallbacks() {
   constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
   constexpr uint32_t event = 0x3001;
@@ -1577,6 +1630,92 @@ static void test_credential_manager() {
            static_cast<int32_t>(0xe00002f0));  // kIOReturnNotFound
   }
   expect("other env var returns zero", acm_call(conn, env_req(69), 128, reply, logged), 0);
+
+  constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
+  constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);
+
+  // External-form lookup (0x12: 5 bytes; 0x25: 9 bytes with tracking word).
+  for (uint8_t op : {uint8_t{0x12}, uint8_t{0x25}}) {
+    const uint32_t want_len = op == 0x25 ? 9u : 5u;
+    expect("ACM external form rejects short request",
+           acm_call(conn, command(op), 32, reply, logged), kBadArg);
+    std::string zero_req = command(op) + std::string(16, 0);
+    expect("ACM external form rejects undersized output",
+           acm_call(conn, zero_req, want_len - 1, reply, logged), kNoSpace);
+    expect("ACM external form all-zero id succeeds",
+           acm_call(conn, zero_req, 32, reply, logged), 0);
+    std::string body = inbandFrom(reply);
+    expect("ACM external form all-zero id returns valid=0",
+           body.size() == want_len && u32At(body, 0) == 0 && (want_len == 5 || u32At(body, 5) == 0), 1);
+
+    std::string nz_req = zero_req;
+    nz_req[12] = 0x5a;
+    expect("ACM external form non-zero id succeeds",
+           acm_call(conn, nz_req, 32, reply, logged), 0);
+    body = inbandFrom(reply);
+    expect("ACM external form non-zero id returns valid=1",
+           body.size() == want_len && u32At(body, 0) == 1 && (want_len == 5 || u32At(body, 5) == 1), 1);
+  }
+
+  // ACL constraint verification (0x0b and 0x20).
+  auto acl_req = [&](uint8_t op, const std::string& constraint, bool with_op) {
+    std::string req = command(op) + std::string(16, '\x11');
+    put32(req, static_cast<uint32_t>(constraint.size()));
+    req += constraint;
+    if (with_op) {
+      put32(req, 2);
+      req += "oe";
+    }
+    req.push_back(1);  // preflight
+    put32(req, 0);     // max_global_cred_age
+    put32(req, 0);     // param_count
+    return req;
+  };
+  const std::string der_true_ff("\x01\x01\xff", 3);
+  const std::string der_true_01("\x01\x01\x01", 3);
+  const std::string der_false("\x01\x01\x00", 3);
+  const std::string der_cup("\x31\x0a\x30\x08\x0c\x03" "cup\x01\x01\xff", 12);
+
+  expect("ACM 0x0b DER true undersized output returns kIOReturnNoSpace",
+         acm_call(conn, acl_req(0x0b, der_true_ff, false), 19, reply, logged), kNoSpace);
+  expect("ACM 0x0b DER true succeeds",
+         acm_call(conn, acl_req(0x0b, der_true_ff, false), 64, reply, logged), 0);
+  {
+    std::string body = inbandFrom(reply);
+    expect("ACM 0x0b DER true returns 20-byte satisfied leaf reply",
+           body.size() == 20 && u32At(body, 0) == 1 && u32At(body, 4) == 6 &&
+               u32At(body, 8) == 2 && u32At(body, 16) == 0,
+           1);
+  }
+
+  expect("ACM 0x20 DER true (0x01) succeeds",
+         acm_call(conn, acl_req(0x20, der_true_01, true), 64, reply, logged), 0);
+  {
+    std::string body = inbandFrom(reply);
+    expect("ACM 0x20 DER true returns 20-byte satisfied leaf reply",
+           body.size() == 20 && u32At(body, 0) == 1 && u32At(body, 4) == 6, 1);
+  }
+
+  expect("ACM 0x20 DER false succeeds",
+         acm_call(conn, acl_req(0x20, der_false, true), 64, reply, logged), 0);
+  {
+    std::string body = inbandFrom(reply);
+    expect("ACM 0x20 DER false returns 20-byte unsatisfied leaf reply",
+           body.size() == 20 && u32At(body, 0) == 0 && u32At(body, 4) == 6 && u32At(body, 8) == 1, 1);
+  }
+
+  expect("ACM 0x20 passcode constraint undersized output returns kIOReturnNoSpace",
+         acm_call(conn, acl_req(0x20, der_cup, true), 23, reply, logged), kNoSpace);
+  expect("ACM 0x20 passcode constraint succeeds",
+         acm_call(conn, acl_req(0x20, der_cup, true), 64, reply, logged), 0);
+  {
+    std::string body = inbandFrom(reply);
+    expect("ACM 0x20 passcode constraint returns 24-byte unsatisfied passcode reply",
+           body.size() == 24 && u32At(body, 0) == 0 && u32At(body, 4) == 1 && u32At(body, 16) == 4, 1);
+  }
+
+  expect("ACM 0x0b malformed constraint returns kIOReturnBadArgument",
+         acm_call(conn, acl_req(0x0b, std::string("\x01\x01\x02", 3), false), 64, reply, logged), kBadArg);
 }
 
 // Threads that look services up and open them all at once, from the process's first call on, which
@@ -2179,6 +2318,7 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+  test_carplay_touch();
   test_keystore();
   test_aks_ref_key_dispatch();
 
@@ -2743,6 +2883,37 @@ int main() {
   expect("match IOPlatformExpertDevice", ask(2873, 0, matchPed, nullptr, mig::Kobj::kIoMain, &ports), 0);
   uint32_t pedNode = (!ports.empty() && ports[0] >= 0x4000) ? (ports[0] - 0x4000) : 0;
   expect("IOPlatformExpertDevice found", pedNode != 0 ? 1 : 0, 1);
+
+  // Out-of-line replies from several threads: each thread's reply bytes must stay its own from
+  // the time serve() returns until the caller has copied them (as the mach message send does).
+  {
+    std::vector<std::pair<uint32_t, std::string>> distinct;
+    for (uint32_t n = 1; n < 64 && distinct.size() < 4; ++n) {
+      std::string ool;
+      if (ask(2811, n, "", nullptr, mig::Kobj::kIoObject, nullptr, &ool) != 0 || ool.empty()) continue;
+      bool seen = false;
+      for (const auto& d : distinct) seen = seen || d.second == ool;
+      if (!seen) distinct.push_back({n, ool});
+    }
+    expect("ool threads: found nodes with different property bytes", distinct.size() >= 2 ? 1 : 0, 1);
+    const char* env = getenv("IOKITTEST_OOL_ITERS");
+    const int iters = env ? atoi(env) : 20000;
+    std::atomic<int> bad{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (const auto& d : distinct) {
+      threads.emplace_back([&, node = d.first, want = d.second] {
+        while (!go.load()) std::this_thread::yield();
+        for (int i = 0; i < iters && bad.load() == 0; ++i) {
+          std::string ool;
+          if (ask(2811, node, "", nullptr, mig::Kobj::kIoObject, nullptr, &ool) != 0 || ool != want) ++bad;
+        }
+      });
+    }
+    go = true;
+    for (auto& t : threads) t.join();
+    expect("ool threads: every reply keeps its own bytes", bad.load(), 0);
+  }
 
   expect("IOPlatformExpertDevice class", ask(2800, pedNode, "", &payload), 0);
   checkStr("IOPlatformExpertDevice class name", cstrFrom(payload), "IOPlatformExpertDevice");

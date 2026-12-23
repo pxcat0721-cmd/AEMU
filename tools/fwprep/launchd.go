@@ -372,7 +372,6 @@ var accountServiceLabels = []string{
 var launchdReenabledLabels = append([]string{
 	// iCloud Photo Library (CPL) background sync daemon needed by Photos/photolibraryd.
 	"com.apple.assetsd.nebulad",
-	// Wallet's library of passes; Safari asks for it before opening a .pkpass.
 	"com.apple.passd",
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
 	"com.apple.gamepolicyd",
@@ -407,7 +406,6 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.amsaccountsd",
 	"com.apple.amsengagementd",
 	"com.apple.jetpackassetd",
-	"com.apple.passd",
 	"com.apple.intelligentroutingd",
 	"com.apple.generativeexperiencesd",
 	"com.apple.duetexpertd",
