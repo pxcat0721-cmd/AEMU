@@ -319,6 +319,9 @@ jobs:
           restore-keys: sapd-linux-
       - name: App Store SAP signer (sapd)
         run: |
+          if [ -f build/unicorn/android/CMakeCache.txt ] && ! grep -qF "$GITHUB_WORKSPACE" build/unicorn/android/CMakeCache.txt; then
+            rm -rf build/unicorn/android
+          fi
           rustup target add aarch64-linux-android
           JOBS=$(nproc) scripts/build-sapd.sh android
 
