@@ -2029,8 +2029,7 @@ Sys do_fcntl(const uint64_t* a) {
     case 96:   // F_GETCONFINED
       return Sys::ok(0);
     case 40:   // F_FLUSH_DATA: validated no-op matching B_fsync/F_FULLFSYNC/F_BARRIERFSYNC
-    case 41:   // F_CHKCLEAN
-    case 76: { // F_SINGLE_WRITER
+    case 41: { // F_CHKCLEAN
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
       if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd)))
