@@ -607,7 +607,7 @@ func TestPrepareDataStoreAndAPNsPaths(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(base, "disks"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(base, "disks/disk0s1"), []byte("NXSB"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(base, "disks/disk0s1"), testDiskHeader(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

@@ -4852,8 +4852,8 @@ Sys fsctl_call(int n, const uint64_t* a) {
     if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
     if (fd_guest_path(fd, gpth_resolved) == 0) (void)path::resolve(gpth_resolved, follow, hp);
   } else {
-    const char* gpth = gstr(a[0]);
-    if (!gpth) return Sys::fail(d::EFAULT_);
+    char gpth[kDarwinPathMax];
+    if (int e = copy_in_path(a[0], gpth)) return Sys::fail(e);
     follow = (a[3] & 1 /*FSOPT_NOFOLLOW*/) == 0;
     if (int e = at_path(d::AT_FDCWD_, gpth, follow, hp, gpth_resolved)) return Sys::fail(e);
     int sr = follow ? stat(hp, &st) : lstat(hp, &st);
