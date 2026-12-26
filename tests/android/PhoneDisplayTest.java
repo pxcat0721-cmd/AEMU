@@ -3,6 +3,7 @@ package dev.idroid.panel;
 
 public final class PhoneDisplayTest {
     public static void main(String[] args) throws Exception {
+        cameraHole();
         navigationBar();
         // A 1488 x 2266 panel fitted in a 2400 x 1080 view spans x = 378..2022.
         // With a portrait surface those edges must both fit inside its 1080 pixels.
@@ -41,6 +42,10 @@ public final class PhoneDisplayTest {
         if (!saver.spec().equals("780x1688@2")) throw new AssertionError(saver.spec());
         if (!fixed.effective(java.util.Arrays.asList("--phone-display", "1170x2598@3"))
                 .spec().equals("1170x2598@3")) throw new AssertionError("tall override of fixed preset");
+        PhoneDisplay fixedImmersive = new PhoneDisplay(PhoneDisplay.IPHONE_14, 3, false, 1224, 2992, 0, true);
+        if (fixedImmersive.requestedWidth != PhoneDisplay.IPHONE_14
+                || !fixedImmersive.spec().equals("1170x2532@3"))
+            throw new AssertionError("iPhone 14 preset stays stock under Immersive " + fixedImmersive.spec());
         PhoneDisplay tall = new PhoneDisplay(390, 3, false, 1200, 2670);
         if (!tall.spec().equals("1170x2604@3") || tall.standard()) throw new AssertionError(tall.spec());
         if (!new PhoneDisplay(390, 3, true, 1200, 2670).spec().equals(tall.spec()))
@@ -95,6 +100,38 @@ public final class PhoneDisplayTest {
         if (hdAuto3x.points != 320 || hdAuto3x.scale != 3 || !hdAuto3x.spec().equals("960x2136@3")
                 || hdAuto3x.nativeFit() || hdAuto3x.autoFit() != PhoneDisplay.AutoFit.MIN_WIDTH)
             throw new AssertionError(hdAuto3x.spec());
+        PhoneDisplay razrOff = new PhoneDisplay(390, 3, false, 1224, 2992);
+        if (!razrOff.spec().equals("1170x2532@3"))
+            throw new AssertionError("Razr toggle off " + razrOff.spec());
+        PhoneDisplay razrOn = new PhoneDisplay(390, 3, false, 1224, 2992, 0, true);
+        if (!razrOn.spec().equals("1170x2862@3"))
+            throw new AssertionError("Razr toggle on " + razrOn.spec());
+        if (!razrOn.effective(java.util.Arrays.asList("--phone-display", razrOn.spec()))
+                .spec().equals(razrOn.spec()))
+            throw new AssertionError("Razr override " + razrOn.spec());
+        PhoneDisplay razr2x = new PhoneDisplay(390, 2, false, 1224, 2992, 0, true);
+        if (!razr2x.spec().equals("780x1908@2"))
+            throw new AssertionError("Razr 2x " + razr2x.spec());
+        PhoneDisplay razrClamp = new PhoneDisplay(390, 3, false, 1000, 3000, 0, true);
+        if (!razrClamp.spec().equals("1170x2928@3"))
+            throw new AssertionError("Razr clamp " + razrClamp.spec());
+        // 720 x 1760 is inside 22.5:9 and above 21:9. At 3× no supported width fits.
+        PhoneDisplay narrowOn = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 720, 1760, 0, true);
+        if (narrowOn.points != 320 || !narrowOn.spec().equals("960x2346@3")
+                || narrowOn.autoFit() != PhoneDisplay.AutoFit.MIN_WIDTH)
+            throw new AssertionError("narrow immersive " + narrowOn.spec() + " " + narrowOn.autoFit());
+        PhoneDisplay narrowOff = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 720, 1760);
+        if (narrowOff.points != 390 || !narrowOff.standard()
+                || narrowOff.autoFit() != PhoneDisplay.AutoFit.FALLBACK)
+            throw new AssertionError("narrow immersive off " + narrowOff.spec() + " " + narrowOff.autoFit());
+        PhoneDisplay razrAutoOn = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1224, 2992, 0, true);
+        if (razrAutoOn.points != 390 || !razrAutoOn.spec().equals("1170x2862@3")
+                || razrAutoOn.autoFit() != PhoneDisplay.AutoFit.FITS)
+            throw new AssertionError("Razr Auto on " + razrAutoOn.spec());
+        PhoneDisplay razrAutoOff = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1224, 2992);
+        if (!razrAutoOff.spec().equals("1170x2532@3")
+                || razrAutoOff.autoFit() != PhoneDisplay.AutoFit.FALLBACK)
+            throw new AssertionError("Razr Auto off " + razrAutoOff.spec());
         // Auto width + Auto quality: 3x normally (360 pt on 1080p), 2x under Battery Saver (390 pt).
         PhoneDisplay autoBothNormal = new PhoneDisplay(PhoneDisplay.AUTO, PhoneDisplay.AUTO, false, 1080, 2340);
         if (autoBothNormal.quality != PhoneDisplay.AUTO || !autoBothNormal.spec().equals("1080x2340@3")
@@ -207,5 +244,58 @@ public final class PhoneDisplayTest {
             if (!new PhoneDisplay(390, 3, false, 1080, height, 100).standard())
                 throw new AssertionError("non-phone aspect " + height);
         }
+        // 1080 x 2800 is above 22.5:9. A 200 px bar leaves 1080 x 2600, under the ceiling,
+        // so Immersive must size to that usable ratio instead of the full-panel clamp.
+        PhoneDisplay above = new PhoneDisplay(390, 3, false, 1080, 2800, 200, true);
+        if (!above.spec().equals("1170x2814@3"))
+            throw new AssertionError("immersive nav before ceiling " + above.spec());
+        if (!new PhoneDisplay(390, 3, false, 1080, 2800, 0, true).spec().equals("1170x2928@3"))
+            throw new AssertionError("immersive ceiling without a bar");
+        if (!new PhoneDisplay(390, 3, false, 1080, 2800, 200).standard())
+            throw new AssertionError("nav ignored above 21:9 without Immersive");
+    }
+
+    private static void cameraHole() {
+        // Pixel 8: a 72.5 px hole centred 65.75 px down, shown point to point and at 390 points.
+        String exact = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 503.5f, 29.5f, 576, 102);
+        String scaled = PhoneDisplay.cameraHole(1170, 2600, 3, 0, 0, 1080, 2400, 503.5f, 29.5f, 576, 102);
+        if (!"21.92,24.17,24.17".equals(exact) || !"23.74,26.18,26.18".equals(scaled))
+            throw new AssertionError("camera hole " + exact + " " + scaled);
+        // The same hole known only as a rectangle from the edge, and one for two cameras.
+        String edge = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 503.5f, 0, 576, 102);
+        String two = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 420, 30, 660, 105);
+        if (!"21.92,24.17,24.17".equals(edge) || !"22.50,80.00,25.00".equals(two))
+            throw new AssertionError("camera hole " + edge + " " + two);
+        // Turned, the panel's top edge is on the left, at the bottom, on the right.
+        String left = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 1, 2400, 1080, 29.5f, 504, 102, 576.5f);
+        String down = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 2, 1080, 2400, 504, 2298, 576.5f, 2370.5f);
+        String over = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 3, 2400, 1080, 2298, 503.5f, 2370.5f, 576);
+        if (!exact.equals(left) || !exact.equals(down) || !exact.equals(over))
+            throw new AssertionError("camera hole " + left + " " + down + " " + over);
+        if (!PhoneDisplay.panel(java.util.Arrays.asList("--panel", "1080x2340"))
+                || PhoneDisplay.panel(java.util.Arrays.asList("--phone-display", "1080x2340@3")))
+            throw new AssertionError("the screen's size as --panel");
+        // A Pixel 10 Pro whose navigation bar takes 63 px, also turned, and a phone where the
+        // stock picture is as high as that area and a little narrower than the panel.
+        String above = PhoneDisplay.cameraHole(1170, 2544, 3, 63, 0, 1080, 2410, 504, 30, 576, 102);
+        String beside = PhoneDisplay.cameraHole(1170, 2544, 3, 63, 1, 2410, 1080, 30, 504, 102, 576);
+        String narrow = PhoneDisplay.cameraHole(1170, 2532, 3, 63, 0, 1080, 2392, 504, 30, 576, 102);
+        if (!"23.85,26.01,26.01".equals(above) || !above.equals(beside) || !"23.92,26.09,26.09".equals(narrow)
+                || PhoneDisplay.cameraHole(1170, 2544, 3, 0, 0, 1080, 2410, 504, 30, 576, 102) != null)
+            throw new AssertionError("camera hole above the bar " + above + " " + beside + " " + narrow);
+        // A hole that is not in the middle: 5 px are within what the island covers, 7 and 50 not.
+        if (PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 509, 30, 581, 102) == null
+                || PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 511, 30, 583, 102) != null
+                || PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 566, 30, 614, 78) != null)
+            throw new AssertionError("a camera hole beside the middle");
+        // No hole, a wide notch, one in the corner, a picture that stops short of the panel, and
+        // pillarboxed portrait tablets/foldables fitted by height.
+        if (PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 0, 0, 0, 0) != null
+                || PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 300, 0, 780, 90) != null
+                || PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 60, 30, 130, 100) != null
+                || PhoneDisplay.cameraHole(1080, 2336, 3, 0, 0, 1080, 2400, 503.5f, 29.5f, 576, 102) != null
+                || PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1600, 2400, 764, 30, 836, 102) != null
+                || PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1812, 2176, 870, 30, 942, 102) != null)
+            throw new AssertionError("no camera hole to line up with");
     }
 }

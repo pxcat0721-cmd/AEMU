@@ -3,6 +3,7 @@
 // needs the private operations, not a test hook in the production kernel.
 #include <cstdio>
 #include <cstdlib>
+#include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
 
@@ -25,6 +26,18 @@ bool icmp_poll_err_is_readable(int) { return false; }
 bool necp_has_route_watch() { return false; }
 void necp_route_event() {}
 void necp_route_tick() {}
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!n) return true;
+  if (!src) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!n) return true;
+  if (!dst) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
 }
 namespace proc {
 int32_t self_pid() { return 1; }
@@ -55,7 +68,6 @@ uint64_t set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie) {
   return 1;
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
-uint32_t trailer_size(uint64_t) { return 8; }
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t) {
   std::abort();
 }

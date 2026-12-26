@@ -607,7 +607,7 @@ time, and the earliest swap it may be of is reported with none, in its frame's t
 ## Things to know
 
 - The frames go to the app's layer only while the app is in front; while the app is
-  connected in the background, presents are paced to about 2 per second and the panel
+  connected in the background, presents are paced to about 10 per second and the panel
   link gets those copied pictures (with no app connected they fall back to the panel link
   at full rate). `adb install` ends the app and moves the
   package, and with it the relay; the host starts the relay anew from where the package
@@ -625,12 +625,16 @@ time, and the earliest swap it may be of is reported with none, in its frame's t
 The attachment feedback loop requires `VK_EXT_attachment_feedback_loop_layout`,
 `VK_EXT_attachment_feedback_loop_dynamic_state` and `VK_KHR_dynamic_rendering_local_read`
 with their respective features. A draw enables the loop for colour only when it
-reads through it. Tile-image reads also require `VK_EXT_shader_tile_image` with
-colour reads and accelerated coherent access.
+reads through it. Coherent tile-image reads require `VK_EXT_shader_tile_image` with
+`shaderTileImageColorReadAccess` and `shaderTileImageCoherentReadAccelerated`; they
+use dynamic rendering with or without the attachment feedback loop, falling back to
+the feedback loop (where present) or shadow copies for arbitrary-UV and out-of-range
+reads.
 
-Without the loop (as on the Adreno 840 and Mali-G715), `metal2vulkan` uses a Vulkan
-render pass object. When the colour attachments support input usage, Metal's framebuffer
-fetch (`[[color(n)]]`) reads the current pixel with `subpassLoad` in `GENERAL` layout.
+Without either the feedback loop or coherent tile-image reads (as on the Adreno 840
+and Mali-G715), `metal2vulkan` uses a Vulkan render pass object. When the colour
+attachments support input usage, Metal's framebuffer fetch (`[[color(n)]]`) reads the
+current pixel with `subpassLoad` in `GENERAL` layout.
 
 Four changes to `metal2vulkan` brought the App Library comparison against
 the copy-form reference from about 73,662 differing pixels to zero.
@@ -657,7 +661,10 @@ pass or `VkCommandBufferInheritanceRenderingInfo`). This lets the primary choose
 compatible store ops (`VK_ATTACHMENT_STORE_OP_DONT_CARE` on uninterrupted end,
 or `VK_ATTACHMENT_STORE_OP_STORE` on interruption) after the draws. A barrier,
 feedback layout move, or copy that interrupts rendering flushes with the
-original stores before the next load. The initial zero clear, subpass ordering
+original stores before the next load. On PowerVR driver build 6967606 (26.1), a
+secondary command buffer that inherits a dynamic rendering ends in a crash inside
+a later `vkQueueSubmit` (#3347), so its dynamic renderings record on the primary
+with their original stores (`DriverBug::SecondaryInDynamicRendering`). The initial zero clear, subpass ordering
 and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, source attachment stand-ins or YCbCr targets,
 `StoreAndMultisampleResolve` and layered rendering keep their stores (`MultisampleResolve` passes with stand-in or copy-out resolves still discard the `Memoryless` multisample source while keeping the resolved image's store). Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
 
