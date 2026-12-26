@@ -3035,11 +3035,215 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
   return bad;
 }
 
+// Debug: send the guest's TLS to a capture proxy on the host.
+//
+// Optional and off by default. iOS publishes the enabled Wi-Fi proxy from preferences.plist
+// only to State:/Network/Global/Proxies, and the guest's own CFNetwork traffic (Safari, App
+// Store, iCloud) does not pick that up here, while the captive-portal probes do. Rewriting
+// the connect leaves the guest untouched: the capture tool runs as a transparent TLS proxy
+// and takes each connection's certificate chain from its ClientHello.
+//
+// The panel drops a rule file inside the guest root to turn it on:
+//
+//   proxy=127.0.0.1:8463     the capture endpoint (a bare "8463" means 127.0.0.1:8463)
+//   ports=443                destination ports to rewrite (default 443)
+//   vpn=guard                "guard" (default) skips while a VPN carries the path,
+//                            "off" rewrites even then
+//
+// Removing the file turns it off again. Nothing is rewritten while it is absent, and a
+// socket that pins itself to an interface, to a local address, or to a scoped IPv6
+// destination is left alone even when it is present: those are the shapes a VPN uses.
+namespace tcp_redirect {
+constexpr const char* kGuestPath = "/private/var/db/idroid-tcp-redirect";
+constexpr int kMaxPorts = 8;
+
+struct Rule {
+  bool on = false;
+  uint32_t addr = 0;  // network order
+  uint16_t port = 0;  // network order
+  int port_count = 0;
+  uint16_t ports[kMaxPorts] = {};  // host order
+  bool honor_vpn = true;
+};
+
+// A VPN is carrying the path when the effective route is not one of the link types
+// NetworkRoute knows (Wi-Fi, cellular, wired): XNU reports those by IFRTYPE_FUNCTIONAL_*,
+// and a tunnel reports none of them.
+bool vpn_carries_path() {
+  NetworkRoute route = network_route();
+  if (!route.routed()) return false;
+  return route.functional_type() == 0;
+}
+
+const Rule& rule() {
+  static Rule cached;
+  static const Rule kOff;
+  static time_t checked_at = 0;
+  static struct timespec read_stamp {};
+  static bool vpn_path = false;
+
+  time_t now = time(nullptr);
+  if (now == checked_at) {
+    if (cached.honor_vpn && vpn_path) return kOff;
+    return cached;
+  }
+  checked_at = now;
+  vpn_path = vpn_carries_path();
+
+  std::string host(path::root(), path::root_len());
+  host += kGuestPath;
+  struct stat st {};
+  if (stat(host.c_str(), &st) != 0) {
+    if (cached.on) logf("tcp-redirect: off (%s is gone)\n", kGuestPath);
+    cached = Rule{};
+    read_stamp = {};
+    return cached;
+  }
+  if (st.st_mtim.tv_sec != read_stamp.tv_sec || st.st_mtim.tv_nsec != read_stamp.tv_nsec) {
+    read_stamp = st.st_mtim;
+    Rule next;
+    char buf[256] = {};
+    int fd = open(host.c_str(), O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof buf - 1);
+    if (fd >= 0) close(fd);
+
+    bool saw_proxy = false;
+    if (n > 0) {
+      std::string_view text(buf, static_cast<size_t>(n));
+      while (!text.empty()) {
+        size_t eol = text.find('\n');
+        std::string_view line = text.substr(0, eol);
+        text = eol == std::string_view::npos ? std::string_view() : text.substr(eol + 1);
+        while (!line.empty() && isspace(static_cast<unsigned char>(line.back()))) line.remove_suffix(1);
+        while (!line.empty() && isspace(static_cast<unsigned char>(line.front()))) line.remove_prefix(1);
+        if (line.empty() || line.front() == '#') continue;
+
+        std::string_view key, value;
+        if (size_t eq = line.find('='); eq != std::string_view::npos) {
+          key = line.substr(0, eq);
+          value = line.substr(eq + 1);
+        } else {
+          key = "proxy";
+          value = line;
+        }
+
+        if (key == "proxy") {
+          std::string_view addr_text = "127.0.0.1";
+          std::string_view port_text = value;
+          if (size_t colon = value.rfind(':'); colon != std::string_view::npos) {
+            addr_text = value.substr(0, colon);
+            port_text = value.substr(colon + 1);
+          }
+          uint32_t port = 0;
+          auto parsed = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
+          std::string addr_str(addr_text);
+          in_addr addr {};
+          if (parsed.ec != std::errc() || parsed.ptr != port_text.data() + port_text.size() || port == 0 ||
+              port > 65535 || inet_pton(AF_INET, addr_str.c_str(), &addr) != 1) {
+            logf("tcp-redirect: bad proxy '%.*s'\n", static_cast<int>(value.size()), value.data());
+            continue;
+          }
+          next.addr = addr.s_addr;
+          next.port = htons(static_cast<uint16_t>(port));
+          next.port_count = 0;
+          next.ports[next.port_count++] = 443;
+          saw_proxy = true;
+        } else if (key == "ports") {
+          next.port_count = 0;
+          std::string_view rest = value;
+          while (!rest.empty() && next.port_count < kMaxPorts) {
+            size_t comma = rest.find(',');
+            std::string_view item = rest.substr(0, comma);
+            rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+            while (!item.empty() && isspace(static_cast<unsigned char>(item.front()))) item.remove_prefix(1);
+            uint32_t port = 0;
+            auto parsed = std::from_chars(item.data(), item.data() + item.size(), port);
+            if (parsed.ec == std::errc() && port > 0 && port <= 65535)
+              next.ports[next.port_count++] = static_cast<uint16_t>(port);
+          }
+          if (next.port_count == 0) next.ports[next.port_count++] = 443;
+        } else if (key == "vpn") {
+          next.honor_vpn = value != "off";
+        }
+      }
+    }
+
+    next.on = saw_proxy;
+    if (next.on) {
+      logf("tcp-redirect: on, ports -> %u (%d port%s), vpn %s\n", ntohs(next.port),
+           next.port_count, next.port_count == 1 ? "" : "s", next.honor_vpn ? "guarded" : "ignored");
+    }
+    cached = next;
+  }
+  if (cached.honor_vpn && vpn_path) return kOff;
+  return cached;
+}
+
+bool port_redirected(const Rule& r, uint16_t network_port) {
+  uint16_t host_port = ntohs(network_port);
+  for (int i = 0; i < r.port_count; i++)
+    if (r.ports[i] == host_port) return true;
+  return false;
+}
+
+// A socket that names an interface, a local address, or a scoped destination is following
+// a route of its own (a tunnel's): leave it where the guest put it.
+bool pins_its_path(int fd) {
+  char device[64] = {};
+  socklen_t device_len = sizeof device;
+  if (getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device, &device_len) == 0 && device_len > 0 && device[0])
+    return true;
+
+  sockaddr_storage local {};
+  socklen_t local_len = sizeof local;
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &local_len) == 0) {
+    if (local.ss_family == AF_INET) {
+      auto* sin = reinterpret_cast<sockaddr_in*>(&local);
+      if (sin->sin_addr.s_addr != 0) return true;
+    } else if (local.ss_family == AF_INET6) {
+      auto* sin6 = reinterpret_cast<sockaddr_in6*>(&local);
+      if (!IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) return true;
+    }
+  }
+  return false;
+}
+
+void rewrite(int fd, Address& dst) {
+  const Rule& r = rule();
+  if (!r.on) return;
+  if (dst.storage.ss_family != AF_INET && dst.storage.ss_family != AF_INET6) return;
+
+  int type = 0;
+  socklen_t type_len = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) != 0 || type != SOCK_STREAM) return;
+
+  if (dst.storage.ss_family == AF_INET) {
+    auto* sin = reinterpret_cast<sockaddr_in*>(&dst.storage);
+    if (!port_redirected(r, sin->sin_port)) return;
+    if (ntohl(sin->sin_addr.s_addr) >> 24 == 127) return;
+  } else {
+    auto* sin6 = reinterpret_cast<sockaddr_in6*>(&dst.storage);
+    if (!port_redirected(r, sin6->sin6_port)) return;
+    if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) || IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) return;
+    if (sin6->sin6_scope_id != 0) return;
+  }
+  if (pins_its_path(fd)) return;
+
+  auto* out = reinterpret_cast<sockaddr_in*>(&dst.storage);
+  memset(&dst.storage, 0, sizeof dst.storage);
+  out->sin_family = AF_INET;
+  out->sin_port = r.port;
+  out->sin_addr.s_addr = r.addr;
+  dst.len = sizeof(sockaddr_in);
+}
+}  // namespace tcp_redirect
+
 Sys connect_socket(int fd, Address& dst) {
   if (int e = route_carplay(fd, dst)) {
     kevent::socket_ready(fd);
     return Sys::fail(e);
   }
+  tcp_redirect::rewrite(fd, dst);
   if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));

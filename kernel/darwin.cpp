@@ -14,6 +14,7 @@
 #include <cstring>
 #include <unistd.h>
 
+#include "log.h"
 #include "path.h"
 
 namespace idroid::darwin {
@@ -354,6 +355,17 @@ int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len) {
   struct ::stat st{};
   int sr = fd >= 0 ? fstat(fd, &st) : (follow ? ::stat(host_path, &st) : lstat(host_path, &st));
   if (sr != 0) return false;
+  // A dataless header describes a file with no data. Once data exists (fileproviderd
+  // writes downloaded bytes into a cloned placeholder), the header is stale: report
+  // the physical size and do not synthesize SF_DATALESS, or stat/getattrlist say 0.
+  if (S_ISREG(st.st_mode) && st.st_size > 0) {
+    static std::atomic<uint32_t> n_stale{0};
+    if (n_stale.fetch_add(1, std::memory_order_relaxed) < 16u) {
+      logf("ikernel: stale dataless hdr ino=%llu sz=%lld",
+           static_cast<unsigned long long>(st.st_ino), static_cast<long long>(st.st_size));
+    }
+    return false;
+  }
   // iOS fileproviderd also writes DATALESS_CMPFS_TYPE (0x80000001) on dataless
   // directories (mode 040700), not only DATALESS_PKG_CMPFS_TYPE (0x80000002).
   // validate_dataless_cmpfs_hdr above already limits cmp_type to those two values.

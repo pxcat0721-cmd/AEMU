@@ -4,6 +4,10 @@
 
 分支：`feat/icloud-appstore-port`（基准 `upstream/main` `4dd8a9ad`，代码提交至 `d5c739f4` 并完成临时诊断日志清理）
 
+> **2026-12-23 状态更新：** 本文是 12-20 的历史快照。之后分支已合并上游 `40914818`（HEAD `a6151393`），
+> 下面"iCloud Drive 文件内容下载与打开 ✅"的结论**已不再成立**——当前主线是下载完成后变 0 B。
+> 接手现状、证据缺口与取证顺序见 [icloud-drive-handoff-2026-12-23.md](icloud-drive-handoff-2026-12-23.md)。
+
 > 最新踩坑汇总见 [icloud-appstore-pitfalls.md](icloud-appstore-pitfalls.md)，独立 APNs 证书签发与导入见 [apns-setup.md](apns-setup.md)，FairPlay 凭证中继见 [fairplay-credential-relay.md](fairplay-credential-relay.md)。
 
 ## 零、2026-12-20 最新验证状态

@@ -1481,7 +1481,7 @@ Lock& fd_slot(int fd) { return fd_slots[static_cast<unsigned>(fd) % std::size(fd
   // Check logical sizes via apply_dataless_stat: refuse moving from an unmaterialized
   // dataless source, and reject any non-empty destination (physical or dataless logical).
   uint32_t src_gflags = 0, dst_gflags = 0;
-  int64_t src_logical = src_st.st_size, dst_logical = dst_st.st_size;
+  int64_t src_logical = src_st.st_size;
   (void)d::read_guest_flags(nullptr, src_fd, true, &src_gflags, nullptr);
   if (src_gflags & d::UF_COMPRESSED_) {
     d::apply_dataless_stat(nullptr, src_fd, true, true, &src_gflags, &src_logical);
@@ -1489,10 +1489,9 @@ Lock& fd_slot(int fd) { return fd_slots[static_cast<unsigned>(fd) % std::size(fd
   }
   (void)d::read_guest_flags(nullptr, dst_fd, true, &dst_gflags, nullptr);
   const uint32_t dst_raw_flags = dst_gflags;
-  if (dst_gflags & d::UF_COMPRESSED_) {
-    d::apply_dataless_stat(nullptr, dst_fd, true, true, &dst_gflags, &dst_logical);
-  }
-  if (dst_st.st_size != 0 || dst_logical != 0) return fail(d::EFBIG_);
+  // F_MOVEDATAEXTENTS swaps data only (XNU fcntl.h): a dataless placeholder has
+  // zero data bytes even when its decmpfs header records a nonzero logical size.
+  if (dst_st.st_size != 0) return fail(d::EFBIG_);
 
   // Snapshot any prior dst dataless metadata (e.g. a 0-byte dataless placeholder) so
   // rollback on src truncation failure restores dst intact.
