@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdarg>
@@ -51,7 +52,11 @@ void logf(const char* fmt, ...) {
   fputc('\n', stderr);
   abort();
 }
+static std::atomic<bool> fail_panel_watch{false};
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
+  // Only the listener creates a thread without an argument. The brightness
+  // watcher starts on the main thread before the listener.
+  if (!arg && gettid() != getpid() && fail_panel_watch.exchange(false)) return EAGAIN;
   return pthread_create(t, attr, fn, arg);
 }
 namespace battery {
@@ -63,6 +68,15 @@ void report(const Report&) {}
 namespace sensors {
 void report_location(const Report&) {}
 }  // namespace sensors
+namespace proc {
+static std::atomic<int> g_panel_visible_calls{0};
+static std::atomic<int> g_panel_visible_last{-1};
+void set_panel_visible(bool visible) {
+  g_panel_visible_last.store(visible ? 1 : 0, std::memory_order_release);
+  g_panel_visible_calls.fetch_add(1, std::memory_order_acq_rel);
+}
+void notify_panel_resume(pid_t) {}
+}  // namespace proc
 }  // namespace idroid
 
 using namespace idroid;
@@ -525,6 +539,53 @@ static bool test_lock_scanout(hostlink::Picture* pic) {
 
 static void test_unlock_scanout() { pthread_mutex_unlock(&g_scan_lock); }
 
+// The compositor has no input sink. Send real shared-memory notifications
+// across fork, with two clients on the input service's one panel socket.
+static void test_split_panel(int port) {
+  hostlink::init();
+  hostlink::init_brightness();
+  hostlink::share_scanout(test_lock_scanout, test_unlock_scanout);
+  pid_t publisher = fork_with_torch();
+  if (publisher == 0) {
+    failures = 0;
+    auto picture = [](int fd) {
+      uint32_t hdr[4];
+      uint8_t pixels[4 * 4 * 4];
+      return recv_exact_timeout(fd, hdr, sizeof hdr, 3500) && hdr[0] == 0x42464449u &&
+             hdr[1] == 4 && hdr[2] == 4 && recv_exact_timeout(fd, pixels, sizeof pixels, 1000);
+    };
+    int shot = connect_loopback(port), app = connect_loopback(port);
+    uint32_t hdr[4];
+    for (int fd : {shot, app}) {
+      check(fd >= 0 && recv_exact_timeout(fd, hdr, sizeof hdr, 1000) && hdr[0] == 0x57504449u &&
+                picture(fd), "panel client gets power and its initial scan");
+    }
+    if (failures) _exit(1);
+    // IDTS acknowledges that the preceding IDNP has reached the reader.
+    uint32_t request[10] = {0x504e4449u, 1, 0, 0, 0, 0x53544449u, 0, 0, 0, 0};
+    check(send(app, request, sizeof request, 0) == sizeof request &&
+              recv_exact_timeout(app, hdr, sizeof hdr, 1000) && hdr[0] == 0x53544449u,
+          "app opted out of host pictures");
+    hostlink::changed();
+    check(picture(shot) && picture(app), "watcher retry delivers a pending copied frame to both clients");
+    if (failures) _exit(1);
+    hostlink::changed(true);
+    check(picture(shot), "settled GPU picture reaches screenshot client");
+    pollfd pfd = {app, POLLIN, 0};
+    check(poll(&pfd, 1, 100) == 0, "IDNP suppresses GPU pictures for the app");
+    hostlink::changed();
+    check(picture(app), "IDNP still allows copied frames");
+    _exit(failures ? 1 : 0);
+  }
+  hostlink::set_input_sink([](const hostlink::Input&) {});
+  fail_panel_watch = true;
+  hostlink::start();
+  int status = 0;
+  check(waitpid(publisher, &status, 0) == publisher && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "split panel delivery");
+  check(!fail_panel_watch, "first panel watcher creation failed as requested");
+}
+
 // Covers panel cursor protocol compatibility ('IDCU' opt-in) and immediate timedwait wakeup
 // of cursor packets during the 30 Hz CPU scanout interval.
 static void test_panel_cursor_protocol() {
@@ -533,13 +594,16 @@ static void test_panel_cursor_protocol() {
   if (port <= 0) return;
 
   hostlink::g_port = port;
-  hostlink::set_scanout(test_lock_scanout, test_unlock_scanout);
+  test_split_panel(port);
   const uint8_t c_rgba[16] = {0x10, 0x20, 0x30, 0xff, 0x40, 0x50, 0x60, 0x80,
                               0x70, 0x80, 0x90, 0xff, 0xa0, 0xb0, 0xc0, 0x40};
   hostlink::cursor_image(2, 2, c_rgba);
   hostlink::cursor_pos(10, 20, 2, 2, 1920, 1080, true);
 
-  // Client A omits 'IDCU' (simulates tools/panel.py): must receive IDPW and IDFB, never IDCB/IDCP.
+  // Client A omits 'IDCU' (simulates tools/panel.py): must receive IDPW and IDFB, never IDCB/IDCP,
+  // and must not register as a persistent display panel for visibility tracking.
+  proc::g_panel_visible_calls.store(0, std::memory_order_relaxed);
+  proc::g_panel_visible_last.store(-1, std::memory_order_relaxed);
   int fd_a = connect_loopback(port);
   check(fd_a >= 0, "Client A connected to hostlink");
   if (fd_a >= 0) {
@@ -555,6 +619,9 @@ static void test_panel_cursor_protocol() {
     check(poll(&pfd, 1, 60) == 0, "Client A without IDCU never receives IDCB/IDCP");
     close(fd_a);
   }
+  usleep(20000);
+  check(proc::g_panel_visible_calls.load(std::memory_order_acquire) == 0,
+        "non-IDCU client does not toggle panel visibility");
 
   // Client B sends 'IDCU' opt-in and verifies IDCB, IDCP, and immediate wakeup during scanout gap.
   int fd_b = connect_loopback(port);
@@ -616,8 +683,31 @@ static void test_panel_cursor_protocol() {
     int16_t wx = static_cast<int16_t>(hdr[1] & 0xFFFFu);
     int16_t wy = static_cast<int16_t>((hdr[1] >> 16) & 0xFFFFu);
     check(wx == 42 && wy == 84 && elapsed < 25, "IDCP woke immediately during scanout gap");
+    check(proc::g_panel_visible_calls.load(std::memory_order_acquire) == 1 &&
+              proc::g_panel_visible_last.load(std::memory_order_acquire) == 1,
+          "IDCU persistent panel marks panel visible");
     close(fd_b);
+    for (int i = 0; i < 100 && proc::g_panel_visible_calls.load(std::memory_order_acquire) < 2; ++i)
+      usleep(5000);
+    check(proc::g_panel_visible_calls.load(std::memory_order_acquire) == 2 &&
+              proc::g_panel_visible_last.load(std::memory_order_acquire) == 0,
+          "disconnecting persistent panel marks panel hidden");
   }
+
+  // Short-lived connect/close health probes (Kernel.panelAnswers) and IDNP-only companion clients
+  // must not mark the panel visible again.
+  int probe = connect_loopback(port);
+  if (probe >= 0) close(probe);
+  int companion = connect_loopback(port);
+  if (companion >= 0) {
+    uint32_t np[5] = {0x504e4449u, 1u, 0u, 0u, 0u};
+    (void)send(companion, np, sizeof np, 0);
+    close(companion);
+  }
+  usleep(30000);
+  check(proc::g_panel_visible_calls.load(std::memory_order_acquire) == 2 &&
+            proc::g_panel_visible_last.load(std::memory_order_acquire) == 0,
+        "socket probes and IDNP-only clients never toggle panel visibility");
 
   hostlink::set_scanout(nullptr, nullptr);
 }

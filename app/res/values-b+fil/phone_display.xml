@@ -14,8 +14,6 @@
     <string name="phone_points_auto_min">Auto · %1$d pt (%2$s sa %3$d×, pinakamaliit na lapad)</string>
     <string name="phone_points_auto_fallback">Auto · %1$d pt (%2$s sa %3$d×)</string>
     <string name="phone_points_auto_cpu">Auto · kung ginagamit ang CPU, %1$d pt (%2$s sa 2×)</string>
-    <string name="phone_next_boot">Na-save. I-force stop ang iDroid sa mga setting ng app ng Android at buksan muli upang mailapat. Default ay 390 pt sa 3×.</string>
-    <string name="phone_quality_auto">Auto · 2× kapag naka-on ang Battery Saver ng Android sa pag-boot, kung hindi ay 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">Naka-off</string>
     <string name="settings_dynamic_island_activities">May Live Activities</string>

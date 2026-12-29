@@ -17,8 +17,6 @@
     <string name="phone_points_auto_min">Auto · %1$d pt (%2$s la %3$d×, lățime minimă)</string>
     <string name="phone_points_auto_fallback">Auto · %1$d pt (%2$s la %3$d×)</string>
     <string name="phone_points_auto_cpu">Auto · dacă se folosește CPU, %1$d pt (%2$s la 2×)</string>
-    <string name="phone_next_boot">Salvat. Oprește forțat iDroid din setările aplicației Android și redeschide-l pentru a aplica. Valoarea implicită este 390 pt la 3×.</string>
-    <string name="phone_quality_auto">Auto · 2× dacă Economisirea bateriei Android este activă la pornire, altfel 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">Dezactivat</string>
     <string name="settings_dynamic_island_activities">Cu Activități live</string>

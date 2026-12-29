@@ -83,7 +83,7 @@ int32_t asid() { return 100000; }
 }  // namespace proc
 namespace trap {
 int32_t audit_auid_of(int32_t) { return -1; }
-uint32_t voucher_receive_persona(uint32_t p) { return p; }
+uint32_t received_persona(uint32_t sent) { return sent; }
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!n) return true;
   if (!vm::range_in_guest(src, n)) return false;

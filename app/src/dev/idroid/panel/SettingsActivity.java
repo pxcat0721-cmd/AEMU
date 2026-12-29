@@ -73,8 +73,17 @@ public final class SettingsActivity extends Activity {
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled, cellularGranted;
+    private boolean micEnabled, cellularGranted, shownBattery;
     private boolean restartingMac;
+    private String bootstrapLiveModel;
+    private boolean bootstrapLiveChecked;
+    private boolean bootstrapLiveReachable;
+    private DaemonClient.BootstrapInfo bootstrapLiveInfo;
+    private static volatile boolean bootstrapBusy;
+    private Dialogs.Modal activeBootstrapDialog;
+    private static volatile boolean repairingPermissions;
+    private Dialogs.Modal activeRepairDialog;
+    private int bootstrapProbeSeq;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
     private android.graphics.drawable.Drawable revealRestoreBg;
@@ -90,7 +99,7 @@ public final class SettingsActivity extends Activity {
     private Dialogs.Modal crashes;
     private static final int REQUEST_LAN = 37;
     private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
-    private TextView lanDetail, locationDetail;
+    private TextView lanDetail, locationDetail, batteryDetail;
     private DisplayManager displayManager;
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
@@ -185,8 +194,18 @@ public final class SettingsActivity extends Activity {
         }
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
+        if (resumedOnce && page == Page.DEVICE) {
+            Device currentDevice = Device.current(this);
+            if ((currentDevice.ios() || currentDevice == Device.TV) && currentDevice.installed(this)) {
+                bootstrapLiveChecked = false;
+                render();
+            }
+        }
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) render();
+                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) {
+            if (micEnabled != MicLink.enabled(this)) MicLink.prepare(this, getFilesDir());
+            render();
+        }
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
@@ -201,6 +220,9 @@ public final class SettingsActivity extends Activity {
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
+        boolean batteryNow = Setup.batteryUnrestricted(this);
+        if (batteryDetail != null) batteryDetail.setText(batteryDetailText());
+        if (resumedOnce && page == Page.MAIN && batteryNow != shownBattery) render();
         // An async operation started by another instance may have finished while this one
         // was covered (or may finish while this one is active). Adopt state and deliver any
         // one-time result once on this resumed page.
@@ -237,6 +259,14 @@ public final class SettingsActivity extends Activity {
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
         if (crashes != null) crashes.dismiss();
+        if (activeBootstrapDialog != null) {
+            activeBootstrapDialog.dismiss();
+            activeBootstrapDialog = null;
+        }
+        if (activeRepairDialog != null) {
+            activeRepairDialog.dismiss();
+            activeRepairDialog = null;
+        }
         super.onStop();
     }
     private static boolean checking, collecting, shuttingDown;
@@ -536,7 +566,7 @@ public final class SettingsActivity extends Activity {
                 : Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setPadding(dp(8), 0, 0, 0);
         if (back != null) back.setVisibility(page == Page.MAIN ? View.GONE : View.VISIBLE);
-        locationDetail = lanDetail = null;
+        locationDetail = lanDetail = batteryDetail = null;
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
         homeSearchInput = null;
         rebuildIcons = null;
@@ -594,7 +624,7 @@ public final class SettingsActivity extends Activity {
         switch (p) {
             case CONTROLS: return current.ios() || current == Device.MAC;
             case APPS: return current.supportsIpa() || current == Device.MAC;
-            case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
+            case HARDWARE: return true;
             case MAC_DESKTOP: return current == Device.MAC;
             default: return true;
         }
@@ -608,6 +638,14 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         // v0.1 minimalist category rows: monochrome icons on a flat card; red only for shutdown.
         final int neutral = ui.textSecondary, destructive = ui.error;
+        shownBattery = Setup.batteryUnrestricted(this);
+        if (BatteryPrompt.showSettingsBanner(shownBattery)) {
+            LinearLayout banner = group(null);
+            ui.leadingRow(banner, R.drawable.ic_ui_warning, ui.warn,
+                    getString(R.string.battery_warn_title),
+                    current.words(getString(R.string.battery_settings_banner_detail)).toString(),
+                    null, v -> Setup.requestBatteryUnrestricted(this));
+        }
         LinearLayout g = group(null);
         ui.leadingRow(g, R.drawable.ic_ui_home_device, neutral,
                 getString(R.string.settings_device),
@@ -881,7 +919,12 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
-        else if (titleRes == R.string.settings_sileo) summaryRes = R.string.settings_sileo_detail;
+        else if (titleRes == R.string.settings_bootstrap_install)
+            summaryRes = Device.current(this) == Device.TV
+                    ? R.string.settings_bootstrap_install_detail_tv
+                    : R.string.settings_bootstrap_install_detail;
+        else if (titleRes == R.string.settings_bootstrap_uninstall)
+            summaryRes = R.string.settings_bootstrap_uninstall_detail;
         else if (titleRes == R.string.settings_tweaks) summaryRes = R.string.settings_tweaks_detail;
         else if (titleRes == R.string.settings_mac_keyboard_button)
             summaryRes = R.string.settings_mac_keyboard_button_detail;
@@ -910,6 +953,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_shutdown_all)
             summaryRes = R.string.settings_shutdown_all_detail;
         else if (titleRes == R.string.stop_on_remove) summaryRes = R.string.stop_on_remove_detail;
+        else if (titleRes == R.string.battery_item) summaryRes = batterySummary();
         return summaryRes;
     }
 
@@ -951,20 +995,25 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.settings_download_connections,
                 "download connection firmware parallel 下载 连接数 固件 并行", Page.DEVICE,
                 R.drawable.ic_ui_home_device, grey);
-        boolean sileoVisible = phone;
-        if (sileoVisible) {
-            indexSetting(R.string.settings_sileo,
-                    "sileo jailbreak procursus dpkg apt rootless 越狱 插件 包管理", Page.DEVICE,
-                    R.drawable.ic_ui_home_device, grey);
-            java.io.File home = Kernel.home(this);
-            boolean sileoThere = SileoBootstrap.isInstalled(new java.io.File(home, "root"))
-                    || SileoDownload.ready(SileoDownload.dir(home));
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            boolean sileoOn = sileoThere
-                    && prefs.getBoolean(SileoBootstrap.ENABLED + current.model, false);
-            if (sileoOn) {
+        boolean bootstrapVisible = (current.ios() || current == Device.TV) && current.installed(this);
+        if (bootstrapVisible) {
+            java.io.File root = new java.io.File(Kernel.home(this), "root");
+            DaemonClient.BootstrapInfo local = DaemonClient.readLocalBootstrap(root);
+            if (local != null && local.isCompleted()) {
+                indexSetting(R.string.settings_bootstrap_uninstall,
+                        "irisin roothide rootless bootstrap jailbreak owngoal dpkg apt uninstall 越狱 引导 卸载 包管理", Page.DEVICE,
+                        R.drawable.ic_ui_home_device, grey);
                 indexSetting(R.string.settings_tweaks,
-                        "tweaks injection substrate 插件 注入 越狱", Page.DEVICE,
+                        "tweaks injection substrate roothide rootless 插件 注入 越狱", Page.DEVICE,
+                        R.drawable.ic_ui_home_device, grey);
+                if (BootstrapAccounts.file(root) != null) {
+                    indexSetting(R.string.bootstrap_password_row,
+                            "password alpine ssh sudo root mobile bootstrap 密码 越狱 引导", Page.DEVICE,
+                            R.drawable.ic_ui_home_device, grey);
+                }
+            } else {
+                indexSetting(R.string.settings_bootstrap_install,
+                        "irisin roothide rootless bootstrap jailbreak owngoal dpkg apt install 越狱 引导 安装 包管理", Page.DEVICE,
                         R.drawable.ic_ui_home_device, grey);
             }
         }
@@ -1313,6 +1362,8 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_privilege,
                         "privilege shizuku root adb 权限 提权", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
+            }
+            if (ios || current == Device.MAC) {
                 indexSetting(R.string.location_access,
                         "location gps permission 位置 定位 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
@@ -1327,6 +1378,9 @@ public final class SettingsActivity extends Activity {
                         "local network permission lan 局域网 本地网络 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
+            indexSetting(R.string.battery_item,
+                    "battery optimization background unrestricted whitelist doze kill 电池 优化 后台 运行 白名单 无限制 杀后台",
+                    Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
         }
 
         // LANGUAGE
@@ -1375,6 +1429,11 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.net_check,
                     "network check connectivity 网络 检查 联网", Page.SUPPORT,
                     R.drawable.ic_ui_home_diagnostics, cyan);
+            if (current.installed(this)) {
+                indexSetting(R.string.repair_perms,
+                        "repair permissions fix owner keychain trustd signin xattr 修复 权限 钥匙串 登录", Page.SUPPORT,
+                        R.drawable.ic_ui_home_diagnostics, cyan);
+            }
         }
         indexSetting(R.string.diag_title,
                 "diagnostics boot stats 诊断 启动 统计", Page.SUPPORT,
@@ -1495,59 +1554,8 @@ public final class SettingsActivity extends Activity {
                 FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
                 R.string.settings_download_connections_help,
                 v -> FirmwareConnectionChooser.show(this, ui, this::render));
-        if (Device.current(this) == Device.PHONE) {
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            String key = SileoBootstrap.ENABLED + Device.current(this).model;
-            java.io.File home = Kernel.home(this);
-            // Neither is in the APK: the setting is on once they are installed or downloaded.
-            boolean sileoThere = SileoBootstrap.isInstalled(new java.io.File(home, "root"))
-                    || SileoDownload.ready(SileoDownload.dir(home));
-            boolean sileoOn = sileoThere && prefs.getBoolean(key, false);
-            String tweaksKey = SileoBootstrap.TWEAKS_ENABLED + Device.current(this).model;
-            boolean tweaksOn = sileoOn && prefs.getBoolean(tweaksKey, false);
-            LinearLayout jbGroup = group(null);
-            ui.switchRow(jbGroup, getString(R.string.settings_sileo),
-                    getString(R.string.settings_sileo_detail), sileoOn,
-                    (button, checked) -> {
-                        if (!checked) {
-                            prefs.edit().putBoolean(key, false).putBoolean(tweaksKey, false).apply();
-                            button.post(this::render);
-                            return;
-                        }
-                        button.setChecked(false);
-                        Dialogs.builder(this)
-                                .setTitle(R.string.settings_sileo_confirm)
-                                .setMessage(R.string.settings_sileo_warning)
-                                .setNegativeButton(android.R.string.cancel, null)
-                                .setPositiveButton(R.string.settings_sileo_enable, (dialog, which) -> {
-                                    if (sileoThere) {
-                                        prefs.edit().putBoolean(key, true).apply();
-                                        render();
-                                    } else {
-                                        downloadSileo(home, prefs, key);
-                                    }
-                                }).show();
-                    });
-            if (sileoOn) {
-                ui.switchRow(jbGroup, getString(R.string.settings_tweaks),
-                        getString(R.string.settings_tweaks_detail), tweaksOn,
-                        (button, checked) -> {
-                            if (!checked) {
-                                prefs.edit().putBoolean(tweaksKey, false).apply();
-                                return;
-                            }
-                            button.setChecked(false);
-                            Dialogs.builder(this)
-                                    .setTitle(R.string.settings_tweaks_confirm)
-                                    .setMessage(R.string.settings_tweaks_warning)
-                                    .setNegativeButton(android.R.string.cancel, null)
-                                    .setPositiveButton(R.string.settings_tweaks_enable, (dialog, which) -> {
-                                        prefs.edit().putBoolean(tweaksKey, true).apply();
-                                        render();
-                                    }).show();
-                        });
-            }
-            ui.footer(jbGroup, Device.current(this).words(getString(R.string.display_next_boot)));
+        if ((current.ios() || current == Device.TV) && current.installed(this)) {
+            renderBootstrapSection(current);
         }
         boolean installed = false;
         for (Device d : Device.listed()) installed |= d.installed(this);
@@ -1556,48 +1564,566 @@ public final class SettingsActivity extends Activity {
                     v -> deleteSystem());
     }
 
-    /** Fetches the bootstrap and Sileo from their projects; the setting goes on when both are there. */
-    private void downloadSileo(java.io.File home, android.content.SharedPreferences prefs, String key) {
-        java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
-        Dialogs.Modal progress = Dialogs.builder(this)
-                .setTitle(R.string.settings_sileo)
-                .setMessage(getString(R.string.settings_sileo_downloading, 0))
-                .setCancelable(false)
-                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelled.set(true))
-                .show();
-        java.io.File fwprep = new java.io.File(getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-        String agent = "iDroid/" + UpdateCheck.currentVersion(this);
-        new Thread(() -> {
-            String error = null;
-            try {
-                int[] shown = {0};
-                SileoDownload.fetch(SileoDownload.items(fwprep), SileoDownload.dir(home),
-                        SileoDownload.https(agent), (done, total) -> {
-                            int percent = (int) (done * 100 / total);
-                            if (percent == shown[0]) return;
-                            shown[0] = percent;
-                            runOnUiThread(() -> progress.setMessage(
-                                    getString(R.string.settings_sileo_downloading, percent)));
-                        }, cancelled);
-            } catch (java.io.IOException e) {
-                error = e.getMessage() != null ? e.getMessage() : e.toString();
+    private void renderBootstrapSection(Device current) {
+        java.io.File root = new java.io.File(Kernel.home(this), "root");
+        DaemonClient.BootstrapInfo local = DaemonClient.readLocalBootstrap(root);
+        boolean haveLive = bootstrapLiveChecked && current.model.equals(bootstrapLiveModel);
+        DaemonClient.BootstrapInfo effective = haveLive && bootstrapLiveReachable ? bootstrapLiveInfo : local;
+        boolean completed = effective != null && effective.installed && effective.isCompleted();
+        boolean hasAnyRoot = effective != null && effective.installed && !effective.roots.isEmpty();
+        boolean legacy = !completed && !hasAnyRoot && DaemonClient.hasLegacyBootstrap(root);
+
+        if (!haveLive) {
+            probeBootstrapAsync(current, root, local);
+        }
+
+        LinearLayout jbGroup = group(getString(R.string.settings_bootstrap_section));
+        if (completed) {
+            String detail = layoutDisplayName(effective.layout) + "\n" + effective.jbroot;
+            ui.row(jbGroup, getString(R.string.settings_bootstrap_status), detail, null);
+
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String tweaksKey = DaemonClient.TWEAKS_ENABLED + current.model;
+            boolean tweaksOn = prefs.getBoolean(tweaksKey, false);
+            ui.switchRow(jbGroup, getString(R.string.settings_tweaks),
+                    getString(R.string.settings_tweaks_detail), tweaksOn,
+                    (button, checked) -> {
+                        if (!checked) {
+                            prefs.edit().putBoolean(tweaksKey, false).apply();
+                            return;
+                        }
+                        button.setChecked(false);
+                        Dialogs.builder(this)
+                                .setTitle(R.string.settings_tweaks_confirm)
+                                .setMessage(current.words(getString(R.string.settings_tweaks_warning)))
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .setPositiveButton(R.string.settings_tweaks_enable, (dialog, which) -> {
+                                    prefs.edit().putBoolean(tweaksKey, true).apply();
+                                    render();
+                                }).show();
+                    });
+            if (BootstrapAccounts.file(root) != null) {
+                row(jbGroup, getString(R.string.bootstrap_password_row),
+                        BootstrapAccounts.pending(root) && !BootstrapAccounts.usesDefaultPassword(root)
+                                ? current.words(getString(R.string.bootstrap_password_pending)).toString()
+                                : getString(R.string.bootstrap_password_row_detail),
+                        v -> new BootstrapPassword(this, root).change(this::render, () -> { }));
             }
-            String failure = error;
+            row(jbGroup, getString(R.string.settings_bootstrap_uninstall),
+                    getString(R.string.settings_bootstrap_uninstall_detail),
+                    v -> confirmUninstallBootstrap(current, root));
+            ui.footer(jbGroup, current.words(getString(R.string.display_next_boot)));
+        } else {
+            if (legacy) {
+                row(jbGroup, getString(R.string.settings_bootstrap_legacy_title),
+                        getString(R.string.settings_bootstrap_legacy_detail),
+                        v -> confirmDeleteLegacyBootstrap(current, root));
+            }
+            String installDetail = getString(current == Device.TV
+                    ? R.string.settings_bootstrap_install_detail_tv
+                    : R.string.settings_bootstrap_install_detail);
+            row(jbGroup, getString(R.string.settings_bootstrap_install), installDetail,
+                    v -> {
+                        if (DaemonClient.hasLegacyBootstrap(root)) {
+                            confirmDeleteLegacyBootstrap(current, root);
+                        } else {
+                            showInstallBootstrapDialog(current, root);
+                        }
+                    });
+            if (hasAnyRoot) {
+                row(jbGroup, getString(R.string.settings_bootstrap_uninstall),
+                        getString(R.string.settings_bootstrap_uninstall_detail),
+                        v -> confirmUninstallBootstrap(current, root));
+            }
+        }
+    }
+
+    private void probeBootstrapAsync(Device current, java.io.File root, DaemonClient.BootstrapInfo shownLocal) {
+        final int seq = ++bootstrapProbeSeq;
+        final String model = current.model;
+        new Thread(() -> {
+            boolean reachable = false;
+            DaemonClient.BootstrapInfo live = null;
+            if (DaemonClient.socketFile(root).exists()) {
+                try {
+                    live = DaemonClient.forRoot(root).installedBootstrap(DaemonClient.PROBE_TIMEOUT_MS);
+                    reachable = true;
+                } catch (IOException ignored) {
+                    reachable = false;
+                }
+            }
+            final boolean finalReachable = reachable;
+            final DaemonClient.BootstrapInfo finalLive = live;
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || seq != bootstrapProbeSeq) return;
+                if (!model.equals(Device.current(this).model)) return;
+                bootstrapLiveModel = model;
+                bootstrapLiveChecked = true;
+                bootstrapLiveReachable = finalReachable;
+                bootstrapLiveInfo = finalLive;
+                if (page == Page.DEVICE && finalReachable && !bootstrapInfoEquals(shownLocal, finalLive)) {
+                    render();
+                }
+            });
+        }, "bootstrap-probe").start();
+    }
+
+    private static boolean bootstrapInfoEquals(DaemonClient.BootstrapInfo a, DaemonClient.BootstrapInfo b) {
+        boolean aDone = a != null && a.installed && a.isCompleted();
+        boolean bDone = b != null && b.installed && b.isCompleted();
+        if (aDone != bDone) return false;
+        if (!aDone) {
+            boolean aHas = a != null && a.installed && !a.roots.isEmpty();
+            boolean bHas = b != null && b.installed && !b.roots.isEmpty();
+            return aHas == bHas;
+        }
+        return TextUtils.equals(a.layout, b.layout) && TextUtils.equals(a.jbroot, b.jbroot);
+    }
+
+    private String layoutDisplayName(String layout) {
+        if (DaemonClient.LAYOUT_ROOTLESS.equals(layout)) {
+            return getString(R.string.settings_bootstrap_layout_rootless);
+        }
+        return getString(R.string.settings_bootstrap_layout_roothide);
+    }
+
+    private ColorStateList controlTint() {
+        return new ColorStateList(
+                new int[][] {
+                        new int[] {android.R.attr.state_checked},
+                        new int[] {}
+                },
+                new int[] {ui.accent, ui.textSecondary});
+    }
+
+    private void showInstallBootstrapDialog(Device current, java.io.File root) {
+        if (bootstrapBusy) return;
+        boolean tvos = current == Device.TV;
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+
+        ColorStateList tint = controlTint();
+        android.widget.RadioGroup group = new android.widget.RadioGroup(this);
+        group.setOrientation(android.widget.RadioGroup.VERTICAL);
+
+        final int idRootHide = View.generateViewId();
+        final int idRootless = View.generateViewId();
+
+        android.widget.RadioButton rootHideBtn = new android.widget.RadioButton(this);
+        rootHideBtn.setId(idRootHide);
+        rootHideBtn.setText(tvos
+                ? R.string.settings_bootstrap_layout_roothide
+                : R.string.settings_bootstrap_layout_roothide_recommended);
+        rootHideBtn.setTextColor(ui.textPrimary);
+        rootHideBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        rootHideBtn.setButtonTintList(tint);
+        rootHideBtn.setPadding(dp(8), dp(8), dp(4), dp(8));
+        group.addView(rootHideBtn);
+
+        if (!tvos) {
+            android.widget.RadioButton rootlessBtn = new android.widget.RadioButton(this);
+            rootlessBtn.setId(idRootless);
+            rootlessBtn.setText(R.string.settings_bootstrap_layout_rootless_deprecated);
+            rootlessBtn.setTextColor(ui.textPrimary);
+            rootlessBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            rootlessBtn.setButtonTintList(tint);
+            rootlessBtn.setPadding(dp(8), dp(8), dp(4), dp(8));
+            group.addView(rootlessBtn);
+        }
+        group.check(idRootHide);
+        content.addView(group);
+
+        if (!tvos) {
+            TextView rootlessWarning = ui.label(content,
+                    getString(R.string.settings_bootstrap_rootless_warning), 12.5f, ui.warn);
+            LinearLayout.LayoutParams warnLp = (LinearLayout.LayoutParams) rootlessWarning.getLayoutParams();
+            warnLp.topMargin = dp(4);
+            warnLp.leftMargin = dp(8);
+            warnLp.rightMargin = dp(4);
+            rootlessWarning.setLayoutParams(warnLp);
+            rootlessWarning.setVisibility(View.GONE);
+            group.setOnCheckedChangeListener((g, checkedId) ->
+                    rootlessWarning.setVisibility(checkedId == idRootless ? View.VISIBLE : View.GONE));
+        }
+
+        final android.widget.CheckBox ownGoalBox;
+        if (!tvos) {
+            ownGoalBox = new android.widget.CheckBox(this);
+            ownGoalBox.setText(R.string.settings_bootstrap_also_owngoal);
+            ownGoalBox.setTextColor(ui.textPrimary);
+            ownGoalBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+            ownGoalBox.setButtonTintList(tint);
+            ownGoalBox.setChecked(true);
+            ownGoalBox.setPadding(dp(8), dp(8), dp(4), dp(8));
+            LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            cbLp.topMargin = dp(10);
+            content.addView(ownGoalBox, cbLp);
+        } else {
+            ownGoalBox = null;
+        }
+
+        Dialogs.builder(this)
+                .setTitle(R.string.settings_bootstrap_install_title)
+                .setMessage(tvos
+                        ? R.string.settings_bootstrap_install_message_tv
+                        : R.string.settings_bootstrap_install_message)
+                .setView(content)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_bootstrap_install_action, (dialog, which) -> {
+                    String layout = (!tvos && group.getCheckedRadioButtonId() == idRootless)
+                            ? DaemonClient.LAYOUT_ROOTLESS
+                            : DaemonClient.LAYOUT_ROOTHIDE;
+                    boolean alsoOwnGoal = ownGoalBox != null && ownGoalBox.isChecked();
+                    launchBootstrapInstall(current, root, layout, alsoOwnGoal);
+                })
+                .show();
+    }
+
+    private void launchBootstrapInstall(Device current, java.io.File root, String layout, boolean alsoOwnGoal) {
+        if (bootstrapBusy) return;
+        bootstrapBusy = true;
+
+        LinearLayout progressView = new LinearLayout(this);
+        progressView.setOrientation(LinearLayout.VERTICAL);
+        TextView statusLabel = ui.label(progressView,
+                getString(R.string.settings_bootstrap_phase_preparing), 14, ui.textPrimary);
+        android.widget.ProgressBar bar = ui.progress(progressView, dp(12));
+        bar.setIndeterminate(true);
+        TextView detailLabel = ui.label(progressView, "", 12, ui.textSecondary);
+        detailLabel.setMaxLines(2);
+        detailLabel.setEllipsize(TextUtils.TruncateAt.END);
+        detailLabel.setVisibility(View.GONE);
+        LinearLayout.LayoutParams detailLp = (LinearLayout.LayoutParams) detailLabel.getLayoutParams();
+        detailLp.topMargin = dp(8);
+        detailLabel.setLayoutParams(detailLp);
+
+        Dialogs.Modal progress = Dialogs.builder(this)
+                .setTitle(R.string.settings_bootstrap_install_title)
+                .setView(progressView)
+                .setCancelable(false)
+                .show();
+        activeBootstrapDialog = progress;
+
+        new Thread(() -> {
+            DaemonClient client = DaemonClient.forRoot(root);
+            try {
+                client.bootstrapStatus(DaemonClient.PROBE_TIMEOUT_MS);
+            } catch (IOException unreachable) {
+                runOnUiThread(() -> {
+                    bootstrapBusy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    progress.dismiss();
+                    showGuestNotRunningDialog(current);
+                });
+                return;
+            }
+
+            java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+            Thread poller = new Thread(() -> {
+                while (!done.get() && !Thread.currentThread().isInterrupted()) {
+                    try {
+                        DaemonClient.BootstrapStatus status = client.bootstrapStatus(DaemonClient.PROBE_TIMEOUT_MS);
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed() && progress.isShowing()) {
+                                updateBootstrapProgressUi(status, statusLabel, detailLabel, bar);
+                            }
+                        });
+                    } catch (IOException ignored) {
+                    }
+                    try {
+                        Thread.sleep(300L);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                }
+            }, "bootstrap-status-poll");
+            poller.setDaemon(true);
+            poller.start();
+
+            DaemonClient.InstallResult result = null;
+            IOException failure = null;
+            try {
+                result = client.installBootstrap(layout, alsoOwnGoal, null, status -> runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && progress.isShowing()) {
+                        updateBootstrapProgressUi(status, statusLabel, detailLabel, bar);
+                    }
+                }));
+            } catch (IOException e) {
+                failure = e;
+            } finally {
+                done.set(true);
+                poller.interrupt();
+            }
+
+            final DaemonClient.InstallResult finalResult = result;
+            final IOException finalFailure = failure;
+            runOnUiThread(() -> {
+                bootstrapBusy = false;
+                bootstrapLiveChecked = false;
                 if (isFinishing() || isDestroyed()) return;
                 progress.dismiss();
-                if (failure == null) {
-                    prefs.edit().putBoolean(key, true).apply();
-                    render();
-                } else if (!cancelled.get()) {
+                render();
+                if (finalResult != null) {
+                    showBootstrapInstallSuccess(finalResult, root);
+                } else if (finalFailure instanceof DaemonClient.RpcException
+                        && ((DaemonClient.RpcException) finalFailure).isAlreadyInstalled()) {
                     Dialogs.builder(this)
-                            .setTitle(R.string.settings_sileo)
-                            .setMessage(getString(R.string.settings_sileo_download_failed, failure))
+                            .setTitle(R.string.settings_bootstrap_install_title)
+                            .setMessage(R.string.settings_bootstrap_already_installed)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                } else {
+                    String reason = finalFailure != null && finalFailure.getMessage() != null
+                            ? finalFailure.getMessage() : String.valueOf(finalFailure);
+                    Dialogs.builder(this)
+                            .setTitle(R.string.settings_bootstrap_install_failed_title)
+                            .setMessage(getString(R.string.settings_bootstrap_install_failed, reason))
                             .setPositiveButton(android.R.string.ok, null)
                             .show();
                 }
             });
-        }, "sileo-download").start();
+        }, "bootstrap-install").start();
+    }
+
+    private void updateBootstrapProgressUi(DaemonClient.BootstrapStatus status,
+                                           TextView statusLabel, TextView detailLabel,
+                                           android.widget.ProgressBar bar) {
+        if (status == null) return;
+        String detail = status.detail;
+        switch (status.phase) {
+            case "preparing":
+                bar.setIndeterminate(true);
+                statusLabel.setText(R.string.settings_bootstrap_phase_preparing);
+                break;
+            case "downloading":
+                if (status.totalBytes > 0) {
+                    bar.setIndeterminate(false);
+                    int permille = (int) Math.max(0L, Math.min(1000L,
+                            (status.downloadedBytes * 1000L) / status.totalBytes));
+                    bar.setProgress(permille);
+                    int pct = permille / 10;
+                    String currentBytes = android.text.format.Formatter.formatShortFileSize(this, status.downloadedBytes);
+                    String totalBytes = android.text.format.Formatter.formatShortFileSize(this, status.totalBytes);
+                    statusLabel.setText(getString(R.string.settings_bootstrap_phase_downloading_progress,
+                            currentBytes, totalBytes) + " (" + pct + "%)");
+                } else {
+                    bar.setIndeterminate(true);
+                    statusLabel.setText(R.string.settings_bootstrap_phase_downloading);
+                }
+                break;
+            case "extracting":
+                bar.setIndeterminate(false);
+                bar.setProgress(700);
+                statusLabel.setText(R.string.settings_bootstrap_phase_extracting);
+                break;
+            case "installing":
+                bar.setIndeterminate(false);
+                bar.setProgress(850);
+                statusLabel.setText(R.string.settings_bootstrap_phase_installing);
+                break;
+            case "firmware":
+                bar.setIndeterminate(false);
+                bar.setProgress(950);
+                statusLabel.setText(R.string.settings_bootstrap_phase_firmware);
+                break;
+            case "packages":
+                if (status.progressPermille >= 0) {
+                    bar.setIndeterminate(false);
+                    int permille = Math.max(0, Math.min(1000, status.progressPermille));
+                    bar.setProgress(permille);
+                    int pct = permille / 10;
+                    statusLabel.setText(getString(R.string.settings_bootstrap_phase_packages) + " (" + pct + "%)");
+                } else {
+                    bar.setIndeterminate(true);
+                    statusLabel.setText(R.string.settings_bootstrap_phase_packages);
+                }
+                break;
+            default:
+                break;
+        }
+        if (detail != null && !detail.isEmpty()) {
+            detailLabel.setText(detail);
+            detailLabel.setVisibility(View.VISIBLE);
+        } else {
+            detailLabel.setVisibility(View.GONE);
+        }
+    }
+
+    private void showBootstrapInstallSuccess(DaemonClient.InstallResult result, java.io.File root) {
+        String rootPath = result.jbroot != null ? result.jbroot : "";
+        StringBuilder message = new StringBuilder();
+        if (result.version != null && !result.version.isEmpty()) {
+            message.append(getString(R.string.settings_bootstrap_installed_summary, result.version, rootPath));
+        } else {
+            message.append(getString(R.string.settings_bootstrap_installed_summary_no_version, rootPath));
+        }
+        if (result.serviceStartWarning != null) {
+            message.append("\n\n").append(getString(R.string.settings_bootstrap_service_warning));
+        }
+        if (result.packagesAttempted) {
+            if (result.packagesError != null) {
+                message.append("\n\n").append(getString(
+                        R.string.settings_bootstrap_packages_failed, result.packagesError));
+            } else if (result.packagesSkipped != null) {
+                message.append("\n\n").append(getString(
+                        R.string.settings_bootstrap_packages_skipped, result.packagesSkipped));
+            } else if (!result.installedPackages.isEmpty()) {
+                message.append("\n\n").append(getString(
+                        R.string.settings_bootstrap_packages_installed,
+                        TextUtils.join(", ", result.installedPackages)));
+            }
+        }
+        Dialogs.Builder installed = Dialogs.builder(this).setTitle(R.string.settings_bootstrap_installed_title);
+        if (BootstrapAccounts.usesDefaultPassword(root)) {
+            message.append("\n\n").append(Device.current(this).words(getString(R.string.bootstrap_password_default)));
+            installed.setNegativeButton(android.R.string.ok, null)
+                    .setPositiveButton(R.string.bootstrap_password_change, (dialog, which) ->
+                            new BootstrapPassword(this, root).change(this::render, () -> { }));
+        } else {
+            installed.setPositiveButton(android.R.string.ok, null);
+        }
+        installed.setMessage(message.toString()).show();
+    }
+
+    private void confirmUninstallBootstrap(Device current, java.io.File root) {
+        if (bootstrapBusy) return;
+        bootstrapBusy = true;
+        new Thread(() -> {
+            DaemonClient.BootstrapInfo live = null;
+            IOException err = null;
+            try {
+                live = DaemonClient.forRoot(root).installedBootstrap(DaemonClient.DEFAULT_TIMEOUT_MS);
+            } catch (IOException e) {
+                err = e;
+            }
+            final DaemonClient.BootstrapInfo finalLive = live;
+            final IOException finalErr = err;
+            runOnUiThread(() -> {
+                bootstrapBusy = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (finalErr != null) {
+                    showGuestNotRunningDialog(current);
+                    return;
+                }
+                if (finalLive == null || !finalLive.installed || finalLive.roots.isEmpty()) {
+                    bootstrapLiveChecked = false;
+                    render();
+                    Dialogs.builder(this)
+                            .setTitle(R.string.settings_bootstrap_uninstall_title)
+                            .setMessage(R.string.settings_bootstrap_uninstall_none)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    return;
+                }
+                String rootsText = TextUtils.join("\n", finalLive.roots);
+                Dialogs.Modal dialog = Dialogs.builder(this)
+                        .setTitle(R.string.settings_bootstrap_uninstall_title)
+                        .setMessage(getString(R.string.settings_bootstrap_uninstall_confirm, rootsText))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setNeutralButton(R.string.settings_bootstrap_uninstall_only, (d, which) ->
+                                performBootstrapUninstall(current, root, finalLive.roots, false))
+                        .setPositiveButton(R.string.settings_bootstrap_uninstall_restart, (d, which) ->
+                                performBootstrapUninstall(current, root, finalLive.roots, true))
+                        .show();
+                Dialogs.danger(dialog);
+            });
+        }, "bootstrap-inspect").start();
+    }
+
+    private void performBootstrapUninstall(Device current, java.io.File root,
+                                           List<String> roots, boolean reboot) {
+        if (bootstrapBusy) return;
+        bootstrapBusy = true;
+        Dialogs.Modal progress = Dialogs.builder(this)
+                .setTitle(R.string.settings_bootstrap_uninstall_title)
+                .setMessage(R.string.settings_bootstrap_uninstalling)
+                .setCancelable(false)
+                .show();
+        activeBootstrapDialog = progress;
+        new Thread(() -> {
+            IOException failure = null;
+            try {
+                DaemonClient.forRoot(root).uninstallBootstrap(roots, reboot);
+            } catch (IOException e) {
+                failure = e;
+            }
+            final IOException finalFailure = failure;
+            runOnUiThread(() -> {
+                bootstrapBusy = false;
+                bootstrapLiveChecked = false;
+                if (isFinishing() || isDestroyed()) return;
+                progress.dismiss();
+                if (finalFailure == null) {
+                    getSharedPreferences("panel", MODE_PRIVATE).edit()
+                            .putBoolean(DaemonClient.TWEAKS_ENABLED + current.model, false).apply();
+                    render();
+                    Dialogs.builder(this)
+                            .setTitle(R.string.settings_bootstrap_uninstall_title)
+                            .setMessage(reboot
+                                    ? R.string.settings_bootstrap_uninstalled_restarting
+                                    : R.string.settings_bootstrap_uninstalled)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                } else {
+                    render();
+                    String reason = finalFailure.getMessage() != null
+                            ? finalFailure.getMessage() : String.valueOf(finalFailure);
+                    Dialogs.builder(this)
+                            .setTitle(R.string.settings_bootstrap_uninstall_title)
+                            .setMessage(getString(R.string.settings_bootstrap_uninstall_failed, reason))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                }
+            });
+        }, "bootstrap-uninstall").start();
+    }
+
+    private void confirmDeleteLegacyBootstrap(Device current, java.io.File root) {
+        if (bootstrapBusy) return;
+        Dialogs.Modal dialog = Dialogs.builder(this)
+                .setTitle(R.string.settings_bootstrap_legacy_title)
+                .setMessage(R.string.settings_bootstrap_legacy_confirm)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_bootstrap_legacy_delete, (d, which) -> {
+                    bootstrapBusy = true;
+                    Dialogs.Modal progress = Dialogs.builder(this)
+                            .setTitle(R.string.settings_bootstrap_legacy_title)
+                            .setMessage(R.string.settings_bootstrap_legacy_deleting)
+                            .setCancelable(false)
+                            .show();
+                    activeBootstrapDialog = progress;
+                    new Thread(() -> {
+                        boolean deleted = DaemonClient.deleteLegacyBootstrap(root);
+                        runOnUiThread(() -> {
+                            bootstrapBusy = false;
+                            bootstrapLiveChecked = false;
+                            if (isFinishing() || isDestroyed()) return;
+                            progress.dismiss();
+                            if (deleted) {
+                                getSharedPreferences("panel", MODE_PRIVATE).edit()
+                                        .putBoolean(DaemonClient.TWEAKS_ENABLED + current.model, false).apply();
+                                render();
+                            } else {
+                                Dialogs.builder(this)
+                                        .setTitle(R.string.settings_bootstrap_legacy_title)
+                                        .setMessage(R.string.settings_bootstrap_legacy_failed)
+                                        .setPositiveButton(android.R.string.ok, null)
+                                        .show();
+                            }
+                        });
+                    }, "bootstrap-legacy-clean").start();
+                })
+                .show();
+        Dialogs.danger(dialog);
+    }
+
+    private void showGuestNotRunningDialog(Device current) {
+        Dialogs.builder(this)
+                .setTitle(R.string.settings_bootstrap_not_running_title)
+                .setMessage(current.words(getString(R.string.settings_bootstrap_not_running_message)))
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
     }
 
     private void display() {
@@ -1622,14 +2148,15 @@ public final class SettingsActivity extends Activity {
         LinearLayout g;
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
+            PhoneDisplay display = Device.phoneDisplay(this,
+                    prefs.getInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH),
+                    prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE));
             phoneDisplay = display;
             LinearLayout screen = group(getString(R.string.phone_display));
             phoneZoomDetail = row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
                     v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), qualityLabel(display),
-                    v -> chooseDisplay(prefs, display, false));
+            ui.row(screen, getString(R.string.phone_quality), qualityLabel(display),
+                    R.string.phone_quality_auto, v -> chooseDisplay(prefs, display, false));
             ui.switchRow(screen, getString(R.string.phone_immersive),
                     getString(R.string.phone_immersive_detail),
                     prefs.getBoolean(PhoneDisplay.IMMERSIVE, false),
@@ -1979,7 +2506,7 @@ public final class SettingsActivity extends Activity {
             ui.footer(store, getString(R.string.store_footer));
         }
         g = group(null);
-        if (current.ios())
+        if (current.ios() || current == Device.MAC)
             locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
                     v -> appPermissions());
         cellularGranted = CellularLink.granted(this);
@@ -1996,6 +2523,17 @@ public final class SettingsActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
         }
+        shownBattery = Setup.batteryUnrestricted(this);
+        batteryDetail = ui.row(g, getString(R.string.battery_item), batteryDetailText(),
+                R.string.battery_help, v -> Setup.requestBatteryUnrestricted(this));
+    }
+
+    private int batterySummary() {
+        return Setup.batteryUnrestricted(this) ? R.string.battery_off : R.string.battery_on;
+    }
+
+    private String batteryDetailText() {
+        return Device.current(this).words(getString(batterySummary())).toString();
     }
 
     private void language() {
@@ -2026,6 +2564,10 @@ public final class SettingsActivity extends Activity {
             rebuildIcons = ui.switchRow(g, getString(R.string.rebuild_icons), getString(R.string.rebuild_icons_detail),
                     prefs.getBoolean(key, false),
                     (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
+            if (current.installed(this)) {
+                row(g, getString(R.string.repair_perms), getString(R.string.repair_perms_detail),
+                        v -> confirmRepairPermissions(current));
+            }
         }
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
@@ -2809,9 +3351,11 @@ public final class SettingsActivity extends Activity {
                 ? R.string.phone_points_native : R.string.phone_points, requested);
     }
 
-    /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
+    /** A backing scale and its pixels; Auto shows the resolved scale without the stale 2× clock note. */
     private String qualityLabel(PhoneDisplay mode) {
-        if (mode.quality == PhoneDisplay.AUTO) return getString(R.string.phone_quality_auto);
+        if (mode.quality == PhoneDisplay.AUTO) {
+            return getString(R.string.phone_quality_auto_resolved, mode.scale, mode.mode());
+        }
         String label = mode.scale + "× · " + mode.mode();
         return mode.scale == 2 ? label + " · " + getString(R.string.phone_quality_no_clock) : label;
     }
@@ -2824,7 +3368,7 @@ public final class SettingsActivity extends Activity {
             choices[1] = PhoneDisplay.IPHONE_14;
             System.arraycopy(PhoneDisplay.WIDTHS, 0, choices, 2, PhoneDisplay.WIDTHS.length);
         } else {
-            choices = new int[]{2, 3, PhoneDisplay.AUTO};
+            choices = new int[]{PhoneDisplay.AUTO, 2, 3};
         }
         String[] labels = new String[choices.length];
         int checked = 0;
@@ -3474,6 +4018,135 @@ public final class SettingsActivity extends Activity {
                         });
                     }, "safe boot").start();
                 }).show();
+    }
+
+    private void confirmRepairPermissions(Device current) {
+        if (repairingPermissions || startingSafe || deleting || bootstrapBusy) return;
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (Installer.busy()) {
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        Dialogs.builder(this)
+                .setTitle(R.string.repair_perms)
+                .setMessage(current.words(getString(R.string.repair_perms_confirm_message)))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.repair_perms_action, (dialog, which) -> runRepairPermissions(current))
+                .show();
+    }
+
+    private void runRepairPermissions(Device current) {
+        if (repairingPermissions || startingSafe || deleting || bootstrapBusy) return;
+        repairingPermissions = true;
+        final android.content.Context app = getApplicationContext();
+        final java.io.File home = current.home(app);
+        final java.io.File root = new java.io.File(home, "root");
+        final java.io.File fwprep = new java.io.File(app.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+
+        Dialogs.Modal progress = Dialogs.builder(this)
+                .setTitle(R.string.repair_perms)
+                .setMessage(R.string.repair_perms_running)
+                .setCancelable(false)
+                .show();
+        activeRepairDialog = progress;
+
+        new Thread(() -> {
+            int repaired = -1;
+            int skipped = 0;
+            String error = null;
+            try {
+                if (!fwprep.exists()) throw new IOException("libfwprep.so missing");
+                if (!root.isDirectory()) throw new IOException("root directory missing");
+                if (DownloadService.running()) throw new IOException(getString(R.string.settings_device_busy));
+                final int[] parsed = {-1, 0};
+                final String[] procErr = {null};
+                // Run on the IPA installer worker between its tasks, then take the Kernel and
+                // WatchActivity locks inside so neither Android unpacking nor an in-flight
+                // guest app installation can be interrupted by offline permission repair.
+                Installer.between(() -> Kernel.runOfflineMaintenance(app, current, () -> {
+                    java.io.File logFile = new java.io.File(home, "fwprep-perms.log");
+                    Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "repair-perms", "-root", root.getPath()))
+                            .redirectError(logFile)
+                            .start();
+                    String lastError = null;
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            if (line.startsWith("repaired ")) {
+                                String[] parts = line.trim().split("\\s+");
+                                try {
+                                    if (parts.length >= 2) parsed[0] = Integer.parseInt(parts[1]);
+                                    if (parts.length >= 4 && "skipped".equals(parts[2])) {
+                                        parsed[1] = Integer.parseInt(parts[3]);
+                                    }
+                                } catch (NumberFormatException ignored) { }
+                            } else if (line.startsWith("error ")) {
+                                lastError = line.substring("error ".length()).trim();
+                            }
+                        }
+                    }
+                    int exit = p.waitFor();
+                    if (exit != 0) {
+                        procErr[0] = lastError != null ? lastError : ("fwprep exited with " + exit);
+                    }
+                    return null;
+                }));
+                if (procErr[0] != null) {
+                    error = procErr[0];
+                } else {
+                    repaired = Math.max(0, parsed[0]);
+                    skipped = Math.max(0, parsed[1]);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                error = e.getMessage();
+            } catch (java.util.concurrent.ExecutionException e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                error = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
+            } catch (Exception e) {
+                error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            }
+            final int finalRepaired = repaired;
+            final int finalSkipped = skipped;
+            final String finalError = error;
+            runOnUiThread(() -> {
+                repairingPermissions = false;
+                if (activeRepairDialog == progress) activeRepairDialog = null;
+                if (progress.isShowing()) progress.dismiss();
+                if (isDestroyed() || isFinishing()) return;
+                if (finalError != null) {
+                    Dialogs.builder(this)
+                            .setTitle(R.string.repair_perms)
+                            .setMessage(getString(R.string.repair_perms_failed, finalError))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    return;
+                }
+                String msg;
+                if (finalRepaired > 0 && finalSkipped > 0) {
+                    msg = getString(R.string.repair_perms_done_updated_skipped, finalRepaired, finalSkipped);
+                } else if (finalRepaired > 0) {
+                    msg = getString(R.string.repair_perms_done_updated, finalRepaired);
+                } else if (finalSkipped > 0) {
+                    msg = getString(R.string.repair_perms_done_skipped, finalSkipped);
+                } else {
+                    msg = getString(R.string.repair_perms_done_clean);
+                }
+                Dialogs.builder(this)
+                        .setTitle(R.string.repair_perms)
+                        .setMessage(msg)
+                        .setNegativeButton(R.string.repair_perms_later, null)
+                        .setPositiveButton(R.string.repair_perms_restart, (d, w) -> {
+                            startActivity(new Intent(this, MainActivity.class)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                            finish();
+                        })
+                        .show();
+            });
+        }, "repair-perms").start();
     }
 
     private void openMainActivity() {

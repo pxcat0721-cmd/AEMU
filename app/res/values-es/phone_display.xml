@@ -13,8 +13,6 @@
     <string name="phone_points_auto_native">Automático · %1$d pt (%2$s a %3$d×, resolución nativa 1:1)</string>
     <string name="phone_points_auto_min">Automático · %1$d pt (%2$s a %3$d×, ancho mínimo)</string>
     <string name="phone_points_auto_fallback">Automático · %1$d pt (%2$s a %3$d×)</string>
-    <string name="phone_next_boot">Guardado. Para aplicarlo, fuerza la detención de iDroid en los ajustes de apps de Android y vuelve a abrirlo. El valor predeterminado es 390 pt a 3×.</string>
-    <string name="phone_quality_auto">Automática · 2× si el ahorro de batería de Android está activado al arrancar; si no, 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">Desactivada</string>
     <string name="settings_dynamic_island_activities">Con actividades en directo</string>

@@ -16,6 +16,7 @@
 #include <string>
 
 #include "aks.h"
+#include "amfi.h"
 #include "avc.h"
 #include "battery.h"
 #include "bluetooth.h"
@@ -43,6 +44,7 @@
 #include "threads.h"
 #include "tcp_endpoints.h"
 #include "ipc.h"
+#include "kcdata.h"
 #include "iokit.h"
 #include "sandbox.h"
 #include "shm.h"
@@ -66,7 +68,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--packages] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
@@ -123,7 +125,7 @@ int main(int argc, char** argv) {
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
-  bool sileo_enabled = false;
+  bool packages_enabled = false;
   bool home_placement = false;
   const char* envs[64];
   int nenv = 0;
@@ -242,7 +244,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--casefold-volume") && !fold_volume && i + 1 < argc) fold_volume = argv[++i];
-    else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
+    else if (!strcmp(argv[i], "--packages")) packages_enabled = true;
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--p-cores") && i + 1 < argc) proc::g_p_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
@@ -257,12 +259,11 @@ int main(int argc, char** argv) {
   if (!root || i >= argc) usage();
   // With one CPU what a watcher waits for can only come once it stops.
   if (sysconf(_SC_NPROCESSORS_ONLN) <= 1) shm::g_spin_cap_us = 0;
-  proc::g_sileo_enabled = sileo_enabled;
-  proc::g_tweaks_enabled = proc::g_tweaks_enabled && sileo_enabled;
-  if (sileo_enabled) {
+  proc::g_packages_enabled = packages_enabled;
+  proc::g_tweaks_enabled = proc::g_tweaks_enabled && packages_enabled;
+  if (packages_enabled) {
     envs[0] = "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
   }
-  envs[nenv] = nullptr;
   const char* program = argv[i];
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
@@ -356,6 +357,7 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  path::init_root_cache_gen(shm::make<std::atomic<uint32_t>>());
   if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)
     home_cores::until = shm::make<std::atomic<uint32_t>>();
   sandbox::init();
@@ -368,6 +370,14 @@ int main(int argc, char** argv) {
   // (not a --scratch run or a single program beside a running guest, whose volumes they are).
   if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
   trap::init_boot_session();
+  {
+    const std::string amfi_path = amfi::state_path_for(path::root(), scratch);
+    if (!amfi::init_state(shm::make<amfi::State>(), amfi_path.c_str(),
+                          strcmp(program, "/sbin/launchd") == 0)) {
+      logf("ikernel: cannot read or clear AMFI boot mode state at %s (errno %d)",
+           amfi_path.c_str(), errno);
+    }
+  }
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   cellular::init();  // the same for the phone's SIM cards
@@ -394,6 +404,7 @@ int main(int argc, char** argv) {
   fsevents::init();
   if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
+  kcdata::init();
   if (first_pid == 1) memobj::start_collector();
   iosurface::init();
   iokit::init_input();
@@ -415,6 +426,32 @@ int main(int argc, char** argv) {
   umask(0022);
   install_signal_handlers();
   install_seccomp();
+  // Load launchdhook-idroid.dylib into PID 1 (/sbin/launchd) on iOS/tvOS when present,
+  // aligning with vphone-cli's LaunchHook -> SystemHook injection chain.
+  static std::string launchd_insert_env;
+  if (first_pid == 1 && !identity::mac()) {
+    char hook_host[path::kMax];
+    if (path::resolve("/usr/lib/launchdhook-idroid.dylib", true, hook_host) == 0 &&
+        access(hook_host, R_OK) == 0) {
+      int insert_idx = -1;
+      for (int e = 0; e < nenv; ++e) {
+        if (envs[e] && strncmp(envs[e], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+          insert_idx = e;
+          break;
+        }
+      }
+      if (insert_idx >= 0) {
+        if (strstr(envs[insert_idx] + 22, "/usr/lib/launchdhook-idroid.dylib") == nullptr) {
+          launchd_insert_env = std::string("DYLD_INSERT_LIBRARIES=/usr/lib/launchdhook-idroid.dylib:") +
+                               (envs[insert_idx] + 22);
+          envs[insert_idx] = launchd_insert_env.c_str();
+        }
+      } else if (nenv < 31) {
+        envs[nenv++] = "DYLD_INSERT_LIBRARIES=/usr/lib/launchdhook-idroid.dylib";
+      }
+    }
+  }
+  envs[nenv] = nullptr;
   char* gargv[64];
   int gargc = 0;
   for (int k = i; k < argc && gargc < 63; ++k) gargv[gargc++] = argv[k];

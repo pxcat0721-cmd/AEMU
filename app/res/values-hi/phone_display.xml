@@ -15,8 +15,6 @@
     <string name="phone_points_auto_min">ऑटो · %1$d pt (%3$d× पर %2$s, सबसे छोटी चौड़ाई)</string>
     <string name="phone_points_auto_fallback">ऑटो · %1$d pt (%3$d× पर %2$s)</string>
     <string name="phone_points_auto_cpu">ऑटो · CPU का उपयोग करने पर, %1$d pt (2× पर %2$s)</string>
-    <string name="phone_next_boot">सहेजा गया। लागू करने के लिए Android ऐप सेटिंग्स में iDroid को फ़ोर्स स्टॉप करें और फिर से खोलें। डिफ़ॉल्ट 3× पर 390 pt है।</string>
-    <string name="phone_quality_auto">ऑटो · बूट पर Android बैटरी सेवर के साथ 2×, अन्यथा 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">बंद</string>
     <string name="settings_dynamic_island_activities">लाइव गतिविधियों के साथ</string>

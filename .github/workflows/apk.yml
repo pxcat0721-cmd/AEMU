@@ -46,11 +46,7 @@ concurrency:
 permissions:
   contents: read
 
-# The metallibs committed in reims-vgpu's working copy, not ones a Mac's Xcode compiles: the path
-# a Linux host always takes, and the Mac's build script then watches nothing of Xcode's, whose
-# paths and times differ from runner to runner (gpu/README.md).
 env:
-  RVG_COMMITTED_METALLIBS: 1
   NDK_VERSION: 29.0.14206865
   XCODE_VERSION: "27.2"
 
@@ -69,7 +65,7 @@ jobs:
         run: |
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-store.sh scripts/build-location.sh scripts/build-cellular.sh scripts/build-stopwatch.sh \
+            scripts/build-store.sh scripts/build-location.sh scripts/build-hooks.sh scripts/build-daemon.sh scripts/build-stopwatch.sh \
             scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle .github/workflows/apk.yml)
           [ -n "$INPUTS" ]
@@ -90,18 +86,19 @@ jobs:
       - uses: actions/checkout@v7
       # Assemble exact Xcode 27.2 iOS guest binaries & Metal bundles on Linux (avoids GitHub
       # macOS arm64 runner capacity cancellations):
-      # - Upstream (23102567) guest binaries, airplay encoder, camera, cellular, stopwatch,
-      #   idroid-installd, idroid-location & Metal bundles from tiann/iDroid beta APK.
+      # - Upstream (v0.14.0 / 80bc3041) guest binaries, unified idroid-daemon, hooks, airplay,
+      #   camera, stopwatch, macOS helpers & Metal bundles from tiann/iDroid v0.14.0 APK.
       # - guest/store Xcode 27.2 binaries from dgscyg/iDroid a6151393 (0 diff vs HEAD guest/store/).
       - name: Assemble Xcode 27.2 guest binaries and Metal bundles
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/upstream-beta.apk" \
-            https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
+          curl -fsSL -o "$RUNNER_TEMP/upstream-0140.apk" \
+            https://github.com/tiann/iDroid/releases/download/v0.14.0/iDroid-v0.14.0.apk
           mkdir -p "$RUNNER_TEMP/up"
-          unzip -q "$RUNNER_TEMP/upstream-beta.apk" 'assets/*' -d "$RUNNER_TEMP/up"
+          unzip -q "$RUNNER_TEMP/upstream-0140.apk" 'assets/*' -d "$RUNNER_TEMP/up"
           UP="$RUNNER_TEMP/up/assets"
           mkdir -p build/camera build/guest-airplay build/guest-audio build/guest-audio-mac build/guest-gamepad \
-            build/guest-installer/share build/guest-dns build/guest-location build/guest-cellular \
+            build/guest-installer/share build/guest-dns build/guest-location build/guest-daemon \
+            build/guest-hooks/ios build/guest-hooks/tvos \
             build/guest-stopwatch/native-clock-phone build/guest-stopwatch/native-clock-watch build/guest-store \
             build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac
           cp "$UP/camera/ISP.mediacapture" build/camera/
@@ -110,14 +107,14 @@ jobs:
           cp -R "$UP/audio/iDroidAudio.driver" build/guest-audio/
           cp -R "$UP/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
           cp -R "$UP/gamepad/GamepadOutput.plugin" build/guest-gamepad/
-          cp "$UP/daemons/idroid-dns" build/guest-dns/idroid-dns
+          cp "$UP/daemons/idroid-daemon" build/guest-daemon/idroid-daemon
+          cp "$UP/daemons-tv/idroid-daemon" build/guest-daemon/idroid-daemon-tvos
+          cp "$UP/hooks-ios/launchdhook-idroid.dylib" "$UP/hooks-ios/SystemHook-idroid.dylib" build/guest-hooks/ios/
+          cp "$UP/hooks-tvos/launchdhook-idroid.dylib" "$UP/hooks-tvos/SystemHook-idroid.dylib" build/guest-hooks/tvos/
           cp "$UP/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
-          cp "$UP/daemons/idroid-location" build/guest-location/idroid-location
-          cp "$UP/cellular/idroid-cellular" build/guest-cellular/idroid-cellular
+          cp "$UP/daemons-mac/idroid-location" build/guest-location/idroid-location-mac
           cp "$UP/native-clock-phone/idroid-stopwatch.dylib" build/guest-stopwatch/native-clock-phone/
           cp "$UP/native-clock-watch/idroid-stopwatch.dylib" build/guest-stopwatch/native-clock-watch/
-          cp "$UP/daemons/idroid-installd" build/guest-installer/
-          cp "$UP/daemons/idroid-pkgclient" build/guest-installer/
           cp "$UP/daemons/idroid-map-snapshot.dylib" build/guest-installer/
           cp "$UP/daemons/idroid-sensors.dylib" build/guest-installer/
           cp "$UP/daemons/idroid-airdrop.dylib" build/guest-installer/
@@ -127,7 +124,7 @@ jobs:
           cp -R "$UP/gpu/reims-graphics.bundle" build/gpu/bundle/
           cp -R "$UP/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
           cp -R "$UP/gpu-mac/reims-graphics.bundle" build/gpu/bundle-mac/
-          curl -fsSL https://github.com/pxcat0721-cmd/iDroid/releases/download/guest-store-a6151393/guest-store-a6151393.tar.gz \
+          curl -fsSL https://github.com/pxcat0721-cmd/AEMU/releases/download/guest-store-a6151393/guest-store-a6151393.tar.gz \
             | tar -xz -C build/guest-store
           chmod +x \
             build/camera/ISP.mediacapture \
@@ -136,13 +133,13 @@ jobs:
             build/guest-audio/iDroidAudio.driver/iDroidAudio \
             build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio \
             build/guest-gamepad/GamepadOutput.plugin/GamepadOutput \
-            build/guest-dns/idroid-dns build/guest-dns/idroid-dns-mac \
-            build/guest-location/idroid-location \
-            build/guest-cellular/idroid-cellular \
+            build/guest-daemon/idroid-daemon build/guest-daemon/idroid-daemon-tvos \
+            build/guest-hooks/ios/launchdhook-idroid.dylib build/guest-hooks/ios/SystemHook-idroid.dylib \
+            build/guest-hooks/tvos/launchdhook-idroid.dylib build/guest-hooks/tvos/SystemHook-idroid.dylib \
+            build/guest-dns/idroid-dns-mac \
+            build/guest-location/idroid-location-mac \
             build/guest-stopwatch/native-clock-phone/idroid-stopwatch.dylib \
             build/guest-stopwatch/native-clock-watch/idroid-stopwatch.dylib \
-            build/guest-installer/idroid-installd \
-            build/guest-installer/idroid-pkgclient \
             build/guest-installer/idroid-map-snapshot.dylib \
             build/guest-installer/idroid-sensors.dylib \
             build/guest-installer/idroid-airdrop.dylib \
@@ -158,14 +155,14 @@ jobs:
             build/gpu/bundle/reims-graphics.bundle/reims-graphics \
             build/gpu/bundle-watch/reims-graphics.bundle/reims-graphics \
             build/gpu/bundle-mac/reims-graphics.bundle/Contents/MacOS/reims-graphics
-          ls -la build/guest-airplay build/guest-installer build/guest-cellular build/guest-store
+          ls -la build/guest-daemon build/guest-hooks/ios build/guest-hooks/tvos build/guest-installer build/guest-store
 
       # One archive, which keeps the files' modes as they are: an artifact's files lose them.
       - name: Pack
         run: |
           mkdir -p build/ios
           tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-store guest-location guest-cellular guest-stopwatch \
+            guest-store guest-location guest-hooks guest-daemon guest-stopwatch \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
@@ -403,6 +400,12 @@ jobs:
             grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
               { echo "::error::APK has no lib/arm64-v8a/$lib"; exit 1; }
           done
+          for asset in assets/daemons/idroid-daemon assets/daemons-tv/idroid-daemon \
+                       assets/hooks-ios/launchdhook-idroid.dylib assets/hooks-ios/SystemHook-idroid.dylib \
+                       assets/hooks-tvos/launchdhook-idroid.dylib assets/hooks-tvos/SystemHook-idroid.dylib; do
+            grep -q "$asset\$" build/apk-contents.txt ||
+              { echo "::error::APK has no $asset"; exit 1; }
+          done
           echo "version=$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log)" >> "$GITHUB_OUTPUT"
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
@@ -419,14 +422,21 @@ jobs:
             java -cp "build/hid-tests:$CP" "dev.idroid.panel.${test}Test"
           done
 
-      - name: GPU driver selection and guest failure diagnostics
+      - name: GPU driver selection, guest failure diagnostics and Send to iOS
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/panel-tests
-          for test in GpuDriver ExitArchive; do
+          for test in GpuDriver ExitArchive SendActivity; do
             javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
             java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
           done
+
+      - name: Send to iOS copy
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/panel-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests tests/android/SendActivityStreamTest.java
+          java -cp "build/panel-tests:$CP" dev.idroid.panel.SendActivityStreamTest
 
       - name: TV remote
         run: |
@@ -439,6 +449,13 @@ jobs:
         with:
           name: ${{ env.NAME }}
           path: out/
+          if-no-files-found: error
+      # ikernel with its debug information, which the APK's has not: gives the lines of the host
+      # frames in a log from this build (llvm-addr2line).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ikernel-${{ env.NAME }}
+          path: build/android/ikernel
           if-no-files-found: error
 
   # Both publishing jobs say build's result themselves: the implicit success() looks at every job

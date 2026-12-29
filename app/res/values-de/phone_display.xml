@@ -14,8 +14,6 @@
     <string name="phone_points_auto_min">Auto · %1$d pt (%2$s bei %3$d×, kleinste Breite)</string>
     <string name="phone_points_auto_fallback">Auto · %1$d pt (%2$s bei %3$d×)</string>
     <string name="phone_points_auto_cpu">Auto · bei CPU-Rendering %1$d pt (%2$s bei 2×)</string>
-    <string name="phone_next_boot">Gespeichert. Beende iDroid in den Android-App-Einstellungen und öffne es neu, um die Änderung anzuwenden. Standard ist 390 pt bei 3×.</string>
-    <string name="phone_quality_auto">Auto · 2× mit Android-Energiesparmodus beim Start, sonst 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">Aus</string>
     <string name="settings_dynamic_island_activities">Mit Live-Aktivitäten</string>

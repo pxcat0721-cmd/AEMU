@@ -14,8 +14,6 @@
     <string name="phone_points_auto_min">Otomatik · %1$d pt (%3$d× ölçekte %2$s, en küçük genişlik)</string>
     <string name="phone_points_auto_fallback">Otomatik · %1$d pt (%3$d× ölçekte %2$s)</string>
     <string name="phone_points_auto_cpu">Otomatik · %1$d pt (CPU ile 2× ölçekte %2$s)</string>
-    <string name="phone_next_boot">Kaydedildi. Uygulamak için iDroid\'i Android uygulama ayarlarından durmaya zorlayıp yeniden açın. Varsayılan 390 pt ve 3×.</string>
-    <string name="phone_quality_auto">Otomatik · başlatmada Android Pil Tasarrufu açıksa 2×, değilse 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">Kapalı</string>
     <string name="settings_dynamic_island_activities">Canlı Etkinlikler sırasında</string>

@@ -86,6 +86,9 @@ int open_flags_to_linux(int d, const char* host_path) {
   if (d & O_DIRECTORY_) l |= O_DIRECTORY;
   if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
+  // O_EVTONLY changes only what an unmount thinks of the descriptor: it is read, listed and
+  // locked as any other. An O_PATH one would refuse (EBADF) the flock that iCloud Drive's bird
+  // takes on the CloudDocs folder it opens so.
   if (d & O_SYMLINK_) {
     // O_SYMLINK opens a symlink itself as O_PATH|O_NOFOLLOW; regular files and directories
     // must open normally so fchflags, ffsctl, fsetattrlist, f*xattr, and getdents64 work.
@@ -191,8 +194,12 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
-  if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
   uint32_t perms = mode & 07777;
+  if (S_ISLNK(st.st_mode)) {
+    if (g_set_symlink_mode)
+      g_set_symlink_mode(st.st_dev, st.st_ino, static_cast<uint16_t>(perms));
+    return 0;
+  }
   uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fd_chmod(fd, host_perms) : chmod(host_path, host_perms);
   if (r != 0) return err(errno);
@@ -547,6 +554,70 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, 
   return true;
 }
 
+int set_guest_acl(const char* host_path, int fd, bool follow, const void* data, size_t len) {
+  if (len > kAclMaxSize) return EINVAL_;
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  char name[4096];
+  if (const char* p = crtime_policy_path(host_path, fd, name, sizeof name); p && crtime_never_kept(p)) return 0;
+  struct ::stat st;
+  int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
+  if (r != 0) return err(errno);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+  if (len == 0) {
+    r = fd >= 0 ? fremovexattr(fd, kAclAttr)
+                : (follow ? removexattr(host_path, kAclAttr) : lremovexattr(host_path, kAclAttr));
+    if (r != 0 && fd >= 0 && errno == EBADF) {
+      char proc[32];
+      path::format_proc_self_fd(proc, sizeof proc, fd);
+      r = removexattr(proc, kAclAttr);
+    }
+    if (r != 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) return 0;
+  } else if (fd >= 0) {
+    r = fsetxattr(fd, kAclAttr, data, len, 0);
+    // An O_PATH descriptor has no xattrs of its own (EBADF): its /proc/self/fd/N name
+    // leads to the same open file (as in get_guest_crtime).
+    if (r != 0 && errno == EBADF) {
+      char proc[32];
+      path::format_proc_self_fd(proc, sizeof proc, fd);
+      r = setxattr(proc, kAclAttr, data, len, 0);
+    }
+  } else {
+    r = follow ? setxattr(host_path, kAclAttr, data, len, 0)
+               : lsetxattr(host_path, kAclAttr, data, len, 0);
+  }
+  if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
+  return 0;
+}
+
+ssize_t get_guest_acl(const char* host_path, int fd, bool follow, void* data, size_t cap) {
+  if (cap < kFilesecHeader) return 0;
+  char name[4096];
+  const char* p = crtime_policy_path(host_path, fd, name, sizeof name);
+  if (!p && fd < 0) return 0;
+  if (p && crtime_never_kept(p)) return 0;
+  ssize_t n;
+  if (fd >= 0) {
+    n = fgetxattr(fd, kAclAttr, data, cap);
+    if (n < 0 && errno == EBADF) {
+      struct ::stat st;
+      if (fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
+        char proc[32];
+        path::format_proc_self_fd(proc, sizeof proc, fd);
+        n = getxattr(proc, kAclAttr, data, cap);
+      }
+    }
+  } else {
+    n = follow ? getxattr(host_path, kAclAttr, data, cap) : lgetxattr(host_path, kAclAttr, data, cap);
+  }
+  if (n < static_cast<ssize_t>(kFilesecHeader)) return 0;
+  uint32_t magic, count;
+  memcpy(&magic, data, 4);
+  memcpy(&count, static_cast<const uint8_t*>(data) + 36, 4);
+  const size_t whole = filesec_size(magic, count);
+  if (!whole || count == kFilesecNoAcl || whole > cap || static_cast<size_t>(n) != whole) return 0;
+  return n;
+}
+
 void lower_guest_crtime(const char* host_path, int fd, const struct ::timespec& old_ctime, bool follow) {
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
@@ -570,8 +641,18 @@ bool is_macos_sealed_guest_path(const char* guest_path) {
   // /usr/local is a firmlink into the Data volume (/usr/share/firmlinks): installers and
   // package managers write there.
   return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20) &&
-          !pfx("/System/Volumes/Hardware", 24)) ||
-         (pfx("/usr", 4) && !pfx("/usr/local", 10)) || pfx("/bin", 4) || pfx("/sbin", 5);
+          !pfx("/System/Volumes/Hardware", 24) &&
+          !pfx("/System/Library/Caches", 22) &&
+          !pfx("/System/Library/Assets", 22) &&
+          !pfx("/System/Library/PreinstalledAssets", 34) &&
+          !pfx("/System/Library/AssetsV2", 24) &&
+          !pfx("/System/Library/PreinstalledAssetsV2", 36) &&
+          !pfx("/System/Library/CoreServices/CoreTypes.bundle/Contents/Library", 62) &&
+          !pfx("/System/Library/Speech", 22)) ||
+         (pfx("/usr", 4) && !pfx("/usr/local", 10) &&
+          !pfx("/usr/libexec/cups", 17) &&
+          !pfx("/usr/share/snmp", 15)) ||
+         pfx("/bin", 4) || pfx("/sbin", 5);
 }
 
 bool is_macos_sealed_host_path(const char* host_path) {
@@ -605,6 +686,9 @@ void sealed_volume_times(const char* host_path, struct ::stat& st) {
 
 bool (*g_read_only_folders)() = nullptr;
 bool (*g_on_attached_volume)(const char* host_path) = nullptr;
+void (*g_set_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t mode) = nullptr;
+bool (*g_get_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t* mode) = nullptr;
+void (*g_forget_symlink_mode)(uint64_t dev, uint64_t ino) = nullptr;
 
 bool is_read_only_host_path(const char* host_path) {
   return host_path && (is_macos_sealed_host_path(host_path) ||
@@ -996,7 +1080,15 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       st.st_gid = def.gid;
     }
   }
-  if (!need_mode || S_ISLNK(st.st_mode)) return;
+  if (!need_mode) return;
+  if (S_ISLNK(st.st_mode)) {
+    if (g_get_symlink_mode) {
+      uint16_t v = 0;
+      if (g_get_symlink_mode(st.st_dev, st.st_ino, &v))
+        st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
+    }
+    return;
+  }
   uint16_t v;
   ssize_t n = fd >= 0 ? fd_getxattr(fd, kModeAttr, &v, 2)
                       : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));

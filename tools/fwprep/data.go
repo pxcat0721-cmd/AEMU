@@ -66,6 +66,12 @@ func ensureStorePaths(root string) error {
 // computer): what the system has made since is kept, except where it says otherwise.
 // lockscreen leaves the phone's lock screen as the firmware has it.
 func prepareData(root, ikernel string, lockscreen bool, islandFill string) error {
+	vision := isVision(root)
+	if vision {
+		if err := checkVisionRoot(root); err != nil {
+			return err
+		}
+	}
 	v := filepath.Join(root, "private/var")
 	devID, err := ensureDeviceIdentity(root)
 	if err != nil {
@@ -150,6 +156,10 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 		if err := disableTVEnhanceDialogue(root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot disable TV EnhanceDialogue DSP: %v\n", err)
 		}
+	} else if vision {
+		if err := seedVisionHome(v); err != nil {
+			return fmt.Errorf("visionOS Home: %w", err)
+		}
 	} else if !isWatch(root) {
 		seedScreenRecording(root)
 	}
@@ -162,22 +172,37 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	if islandFill == "keep" {
-		if _, err := os.Lstat(filepath.Join(root, springBoardManagedRelPath)); !os.IsNotExist(err) {
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "fwprep: cannot stat SpringBoard managed preferences: %v\n", err)
+	if !vision { // SurfBoard has no SpringBoard or Dynamic Island preferences.
+		disableHomeDoublePress := !isWatch(root) && !isTV(root)
+		if islandFill == "keep" {
+			if _, err := os.Lstat(filepath.Join(root, springBoardManagedRelPath)); !os.IsNotExist(err) {
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "fwprep: cannot stat SpringBoard managed preferences: %v\n", err)
+				}
+			} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(false), disableHomeDoublePress); err != nil {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 			}
-		} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(false)); err != nil {
+		} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(islandFill == "yes" && !isWatch(root)), disableHomeDoublePress); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 		}
-	} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(islandFill == "yes" && !isWatch(root))); err != nil {
-		fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 	}
 	if err := seedManagedGlobalPrefs(root, isWatch(root)); err != nil {
 		if !errors.Is(err, errMalformedManagedGlobalPrefs) {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "fwprep: keeping damaged managed global preferences: %v\n", err)
+	}
+	// The privacy indicators (the camera's and the microphone's dots) are Core Animation's own
+	// layers. Where the chip has Medina (an iPhone Duo's T8160) they are the exclave's instead:
+	// SILManager looks them up in the ExclaveOS cryptex's assets and draws them through its
+	// display pipe, none of which is here, so SpringBoard's first commit throws "Invalid
+	// indicator name Camera". The firmware's own switch for it, CAEnableMedina in
+	// com.apple.coreanimation, keeps them Core Animation's; a chip without Medina has none to turn off.
+	if err := seedManagedCoreAnimationPrefs(root); err != nil {
+		if !errors.Is(err, errMalformedManagedCoreAnimationPrefs) {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "fwprep: keeping damaged managed Core Animation preferences: %v\n", err)
 	}
 	if err := stageSystemApps(root); err != nil {
 		if !errors.Is(err, errLaunchIndex) {
@@ -187,6 +212,9 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	}
 	if err := markMigrated(root, v); err != nil {
 		return err
+	}
+	if vision {
+		return prepareVisionServices(root)
 	}
 	if err := pruneLaunchdCache(root); err != nil {
 		return err
@@ -202,7 +230,31 @@ const (
 	arkitPlaneMLKey    = "com.apple.arkit.planeEstimation.mlOnANEDevices"
 )
 
-var errMalformedManagedGlobalPrefs = errors.New("malformed managed global preferences")
+var (
+	errMalformedManagedGlobalPrefs        = errors.New("malformed managed global preferences")
+	errMalformedManagedCoreAnimationPrefs = errors.New("malformed managed Core Animation preferences")
+)
+
+// seedManagedCoreAnimationPrefs sets CAEnableMedina=false in
+// /private/var/Managed Preferences/mobile/com.apple.coreanimation.plist while keeping any
+// unrelated managed preferences and file metadata. Malformed or non-dictionary files are
+// left untouched and reported as errMalformedManagedCoreAnimationPrefs so scripted boots
+// can continue.
+func seedManagedCoreAnimationPrefs(root string) error {
+	path := filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.coreanimation.plist")
+	if raw, err := os.ReadFile(path); err == nil {
+		var doc any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("%w: %s: %v", errMalformedManagedCoreAnimationPrefs, path, err)
+		}
+		if _, ok := doc.(map[string]any); !ok {
+			return fmt.Errorf("%w: %s: not a dictionary", errMalformedManagedCoreAnimationPrefs, path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return mergePlist(path, map[string]any{"CAEnableMedina": false})
+}
 
 // seedManagedGlobalPrefs writes the managed global preferences a root needs, keeping any
 // values already set in /private/var/Managed Preferences/mobile/.GlobalPreferences.plist:
@@ -676,6 +728,10 @@ func disableDaemons(dir string, watch bool) error { return disableDaemonsBut(dir
 // disableDaemonsBut leaves enabled the jobs a package's IOKit service brings back
 // (iokitsvc.go, restoredJobs).
 func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
+	return disableSystemDaemons(dir, watch, false, restored)
+}
+
+func disableSystemDaemons(dir string, watch, vision bool, restored map[string]bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -694,12 +750,16 @@ func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
 	for _, label := range launchdReenabledLabels {
 		delete(disabled, label)
 	}
+	if vision {
+		// Restore the buffer service on roots prepared by the first preview.
+		delete(disabled, "com.apple.polarisd")
+	}
 	if watch {
 		// Older watch roots disabled healthlited because it requires a
 		// 125/3 Mach timebase. ikernel now scales host ticks to 24 MHz.
 		delete(disabled, "com.apple.healthlited")
 	}
-	for _, label := range disabledLabels(watch) {
+	for _, label := range systemDisabledLabels(watch, vision) {
 		if restored[label] {
 			delete(disabled, label)
 			continue
@@ -767,6 +827,7 @@ func clearSetAside(root string) {
 const (
 	springBoardManagedRelPath = "private/var/Managed Preferences/mobile/com.apple.springboard.plist"
 	islandFillKey             = "SBAlwaysRenderSystemApertureFillOnGPU"
+	disableHomeDoublePressKey = "SBDisableHomeButtonDoublePress"
 )
 
 var guestMetaXattrs = [...]string{"user.idroid.mode", "user.idroid.owner"}
@@ -789,7 +850,7 @@ func readGuestMetaXattrs(fd int) map[string][]byte {
 
 // syncSpringBoardIslandFill updates SBAlwaysRenderSystemApertureFillOnGPU for `fwprep job`.
 func syncSpringBoardIslandFill(root string, fill bool) error {
-	return syncSpringBoardManagedPrefs(root, false, false, &fill)
+	return syncSpringBoardManagedPrefs(root, false, false, &fill, false)
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -800,10 +861,13 @@ func boolPtr(b bool) *bool { return &b }
 // SBDontLockEver tracks !lockscreen and we retire the legacy plain clock override.
 // Island-only jobs recover SBDontLockEver for missing, empty or fill-only files left
 // by an earlier build so existing app roots do not stay on the Lock Screen.
+// When disableHomeDoublePress is true, SBDisableHomeButtonDoublePress is enabled so
+// SpringBoard triggers single Home presses immediately instead of waiting 300 ms for a
+// second press.
 // Corrupt, symlinked, or non-dictionary files are left untouched and reported.
 // A nil fill leaves the Dynamic Island key as it is, so changing only the
 // lock-screen preference does not clear it.
-func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fill *bool) error {
+func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fill *bool, disableHomeDoublePress bool) error {
 	path := filepath.Join(root, springBoardManagedRelPath)
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -811,11 +875,18 @@ func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fi
 			return err
 		}
 		doc := map[string]any{}
-		if !setLockscreen || !lockscreen {
+		if setLockscreen {
+			if !lockscreen {
+				doc["SBDontLockEver"] = true
+			}
+		} else if fill != nil {
 			doc["SBDontLockEver"] = true
 		}
 		if fill != nil && *fill {
 			doc[islandFillKey] = true
+		}
+		if disableHomeDoublePress {
+			doc[disableHomeDoublePressKey] = true
 		}
 		if len(doc) == 0 {
 			return nil
@@ -878,7 +949,7 @@ func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fi
 			doc["SBDontLockEver"] = true
 			changed = true
 		}
-	} else if len(doc) == 0 || (len(doc) == 1 && hasFill) {
+	} else if fill != nil && (len(doc) == 0 || (len(doc) == 1 && hasFill)) {
 		// Earlier builds overwrote this plist with only SBAlwaysRenderSystemApertureFillOnGPU.
 		doc["SBDontLockEver"] = true
 		changed = true
@@ -891,6 +962,12 @@ func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fi
 	} else if fill != nil && hasFill {
 		delete(doc, islandFillKey)
 		changed = true
+	}
+	if disableHomeDoublePress {
+		if v, ok := doc[disableHomeDoublePressKey].(bool); !ok || !v {
+			doc[disableHomeDoublePressKey] = true
+			changed = true
+		}
 	}
 	if !changed {
 		return nil

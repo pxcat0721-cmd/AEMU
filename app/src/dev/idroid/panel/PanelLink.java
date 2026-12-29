@@ -52,7 +52,7 @@ final class PanelLink {
     private static final int GAMEPAD_COLOR = 0x43474449;  // 'IDGC'
     private static final int GAMEPAD_ENABLE = 0x45474449; // 'IDGE'
 
-    static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, HOVER = 4;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
             STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6,
             /** The Apple Pencil's double-tap, at no contact. */
@@ -100,8 +100,8 @@ final class PanelLink {
     private volatile HostSocket socket;
     private OutputStream output;
     private boolean firstTouch;
-    private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
-    private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
+    private boolean ringer = true;  // guarded by this, like the outgoing queue
+    private boolean ringerSet;      // true once ringer() has recorded the phone's mode
     final Keyboard keyboard = new Keyboard(this);
     private Thread reader, writer;
 
@@ -325,15 +325,17 @@ final class PanelLink {
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
-    void ringer(boolean ring) {
+    synchronized void ringer(boolean ring) {
         if (ringerSet && ringer == ring) return;
         ringer = ring;
         ringerSet = true;
         sendRinger();
     }
 
-    private void sendRinger() {  // the telephony page's Ringer key, down at ring
-        hidKey(0x0B, 0x2E, ringer);
+    // Read the switch under the same lock as the enqueue. Otherwise a reconnect
+    // can read silent, wait for a change to ring to be queued, then undo it.
+    private synchronized void sendRinger() {
+        hidKey(0x0B, 0x2E, ringer);  // the telephony page's Ringer key, down at ring
     }
 
     synchronized void keyboardKey(long nanos, int slot, int page, int usage, boolean down) {
@@ -351,10 +353,33 @@ final class PanelLink {
                 device == null ? 0 : device.getProductId(), flags, uuid, device == null ? null : device.getName()));
     }
 
+    synchronized void screenKeyboard(int slot, String uuid) {
+        // IDKB: present and left Shift. No Android device or indicator LEDs.
+        send(devicePacket(KEYBOARD, slot, 0, 0, 1 | (1 << 9), uuid, "iDroid Keyboard"));
+    }
+
+    // Hold the writer lock across the chord so a reconnect cannot keep a modifier down.
+    synchronized void screenKey(int slot, int usage, boolean shifted) {
+        if (shifted) keyboardKey(0, slot, PAGE_KEYBOARD, MacKeyMap.HID_LSHIFT, true);
+        keyboardKey(0, slot, PAGE_KEYBOARD, usage, true);
+        keyboardKey(0, slot, PAGE_KEYBOARD, usage, false);
+        if (shifted) keyboardKey(0, slot, PAGE_KEYBOARD, MacKeyMap.HID_LSHIFT, false);
+    }
+
     synchronized void mouseDevice(int slot, MouseState.Device device) {
         if (!inputReady) return;
         send(device == null ? devicePacket(MOUSE_DEVICE, slot, 0, 0, 0, null, null)
                 : devicePacket(MOUSE_DEVICE, slot, device.vendor, device.product, device.flags(), device.uuid, device.name));
+    }
+
+    /** A magic as the links' records have them: 'I', then three of A-Z and 0-9 (kernel/panel_reader.h). */
+    static boolean linkMagic(int magic) {
+        if ((magic & 0xFF) != 'I') return false;
+        for (int shift = 8; shift < 32; shift += 8) {
+            int c = (magic >>> shift) & 0xFF;
+            if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+        }
+        return true;
     }
 
     private static ByteBuffer devicePacket(int magic, int slot, int vendor, int product, int flags, String uuid, String name) {
@@ -500,7 +525,7 @@ final class PanelLink {
                     } else if (magic == GAMEPAD_MOTOR) {
                         gamepad.vibrate(this, c, a, b);
                     } else if (magic == SENSOR_RATE) {
-                        if (a == LOCATION_SENSOR) LocationLink.setDemanded(context, this, b != 0);
+                        if (a == LOCATION_SENSOR) LocationLink.setDemand(context, this, b);
                         else sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
                         readFrame(in, a, b);
@@ -530,16 +555,19 @@ final class PanelLink {
                         int panelH = (c >>> 16) & 0x7FFF;
                         boolean visible = (c & 0x80000000) != 0;
                         listener.onCursorPos(x, y, w, hPx, panelW, panelH, visible);
-                    } else {
+                    } else if (magic == FRAME || magic == CURSOR_IMAGE || !linkMagic(magic)) {
+                        // No record, or a picture of a size that is none: its pixels may follow.
                         throw new IOException("unexpected message " + Integer.toHexString(magic));
                     }
+                    // Else a record of a newer ikernel's: its 16 bytes are passed over. One
+                    // with bytes after them is sent only to a client that asked for it.
                 }
             } catch (IOException e) {
                 // Not running yet, or gone: try again.
             } finally {
                 releaseFrameBuffer();
                 sensors.off();
-                LocationLink.setDemanded(context, this, false);
+                LocationLink.setDemand(context, this, 0);
                 synchronized (this) {
                     socket = null;
                     output = null;

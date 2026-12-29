@@ -4,6 +4,7 @@
 // resolved here, component by component, so that absolute link targets stay inside the
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -104,6 +105,17 @@ inline bool has_nofollow_prefix(const char* guest) {
 void set_root(const char* host_root);
 const char* root();
 size_t root_len();
+// Installs a cross-process shared generation counter for the system path cache (optional;
+// falls back to a process-local counter in standalone tests).
+void init_shared_cache_gen(std::atomic<uint32_t>* shared_gen);
+// Maps a root-anchored shared generation page beside root() so independent ikernel
+// invocations sharing the same root (such as --scratch beside a booted guest) invalidate
+// each other's system path caches; falls back to fallback_gen if the parent is not writable.
+bool init_root_cache_gen(std::atomic<uint32_t>* fallback_gen = nullptr);
+// Invalidates cached system path components across all processes sharing the generation counter.
+void invalidate_sys_cache();
+// Invalidates the system path cache when a host-side guest mutation touches a cached iOS prefix.
+void maybe_invalidate_sys_cache_host(const char* host_path);
 
 // Strips root() from host_path when host_path is root() itself or a descendant under root()/.
 inline bool strip_root(const char* host_path, char* guest_out) {
@@ -154,7 +166,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 // one that is not a link, so the caller need not stat the same file again. have_st says
 // whether it did.
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
-                 bool* have_st, const char* base_guest = nullptr);
+                 bool* have_st, const char* base_guest = nullptr, char* guest_out = nullptr);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS),

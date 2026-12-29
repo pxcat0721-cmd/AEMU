@@ -14,8 +14,9 @@
     <string name="phone_points_auto_native">自动 · 宽 %1$d 点（%2$s，按 %3$d× 渲染，原生 1:1）</string>
     <string name="phone_points_auto_min">自动 · 宽 %1$d 点（%2$s，按 %3$d× 渲染，最小宽度）</string>
     <string name="phone_points_auto_fallback">自动 · 宽 %1$d 点（%2$s，按 %3$d× 渲染）</string>
-    <string name="phone_next_boot">已保存。在安卓应用设置中强行停止 iDroid，再重新打开即可生效。默认宽度为 390 点，倍率为 3×。</string>
-    <string name="phone_quality_auto">自动 · 启动时安卓处于省电模式用 2×，否则用 3×</string>
+    <string name="phone_next_boot">已保存。在安卓应用设置中强行停止 iDroid，再重新打开即可生效。默认为自动。</string>
+    <string name="phone_quality_auto">自动 · 中低端设备或启动时安卓处于省电模式用 2×，否则用 3×</string>
+    <string name="phone_quality_auto_resolved">自动 · %1$d× · %2$s</string>
     <string name="settings_dynamic_island">灵动岛</string>
     <string name="settings_dynamic_island_off">关闭</string>
     <string name="settings_dynamic_island_activities">有实时活动时显示</string>

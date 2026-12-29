@@ -14,8 +14,6 @@
     <string name="phone_points_auto_min">Auto · %1$d pt (%2$s en %3$d×, largeur la plus petite)</string>
     <string name="phone_points_auto_fallback">Auto · %1$d pt (%2$s en %3$d×)</string>
     <string name="phone_points_auto_cpu">Auto · %1$d pt (%2$s en 2× CPU)</string>
-    <string name="phone_next_boot">Enregistré. Force l’arrêt d’iDroid dans les paramètres d’app Android et rouvre-le pour appliquer. Par défaut : 390 pt en 3×.</string>
-    <string name="phone_quality_auto">Auto · 2× avec l’économiseur de batterie Android au démarrage, sinon 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">Désactivé</string>
     <string name="settings_dynamic_island_activities">Avec les activités en direct</string>

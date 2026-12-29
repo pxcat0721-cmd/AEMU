@@ -13,7 +13,6 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -175,10 +174,21 @@ public final class SetupActivity extends Activity {
         super.onPause();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (batteryDialog != null) {
+            batteryDialog.dismiss();
+            batteryDialog = null;
+        }
+        super.onDestroy();
+    }
+
     private int ticks;
     private Setup.Phantom shownPhantom;
     private PhantomGuide shownGuide;
+    private boolean shownBattery;
     private boolean phantomCommands;  // the user asked for the way with a computer
+    private Dialogs.Modal batteryDialog;
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -194,7 +204,8 @@ public final class SetupActivity extends Activity {
                 // Lifted with ADB, or a step done beside the app (split screen), while the page
                 // is open: it says so without a round trip.
                 Setup.Phantom p = Setup.phantom(SetupActivity.this);
-                if (p != shownPhantom || PhantomGuide.of(p == Setup.Phantom.ON,
+                boolean battery = Setup.batteryUnrestricted(SetupActivity.this);
+                if (p != shownPhantom || battery != shownBattery || PhantomGuide.of(p == Setup.Phantom.ON,
                         Setup.developerOptions(SetupActivity.this), Build.VERSION.SDK_INT) != shownGuide) render();
             }
             main.postDelayed(this, 500);
@@ -255,7 +266,8 @@ public final class SetupActivity extends Activity {
         title.setText(words(getText(R.string.welcome_title)));
         // One line of what this is, the choice, then the small print: the page is the
         // choice's, and fits a phone's screen without scrolling.
-        text(body, getText(R.string.welcome_body), 16, WHITE);
+        text(body, getText(Device.current(this) == Device.VISION
+                ? R.string.vision_intro : R.string.welcome_body), 16, WHITE);
         next.setText(R.string.welcome_start);
         // Which device: the one the app is now is marked, and another is a tap away. The
         // words around, the checks and the firmware that follow are the chosen one's.
@@ -466,6 +478,10 @@ public final class SetupActivity extends Activity {
      * that reads as the next thing to press.
      */
     private void offerCpu() {
+        if (Device.current(this) == Device.VISION) {
+            text(body, getString(R.string.vision_gpu_required), 15, WHITE);
+            return;
+        }
         TextView link = text(body, getString(R.string.gpu_cpu_anyway), 13, GREY);
         link.setPaintFlags(link.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
         link.setAlpha(0.7f);
@@ -478,6 +494,7 @@ public final class SetupActivity extends Activity {
      * the CPU without asking, and the system that worked yesterday is refused today.
      */
     private void sayWhatChanged() {
+        if (Device.current(this) == Device.VISION) return;
         if (Kernel.hasFirmware(this)) text(body, words(getText(R.string.gpu_required_before)), 15, WHITE);
     }
 
@@ -695,16 +712,17 @@ public final class SetupActivity extends Activity {
         }
 
         boolean battery = Setup.batteryUnrestricted(this);
-        item(R.string.battery_item, getString(battery ? R.string.battery_off : R.string.battery_on), battery ? GREEN : AMBER);
-        if (!battery)
-            button(body, getString(R.string.battery_allow), v -> {
-                try {
-                    startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:" + getPackageName())));
-                } catch (RuntimeException e) {
-                    open(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
-                }
-            });
+        shownBattery = battery;
+        if (battery && batteryDialog != null) {
+            batteryDialog.dismiss();
+            batteryDialog = null;
+        }
+        item(R.string.battery_item, words(getString(battery ? R.string.battery_off : R.string.battery_on)).toString(),
+                battery ? GREEN : AMBER);
+        if (!battery) {
+            Button allow = button(body, getString(R.string.battery_allow), v -> Setup.requestBatteryUnrestricted(this));
+            if (p != Setup.Phantom.ON) primary(allow);
+        }
         String vendor = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
         for (String m : new String[] {"xiaomi", "redmi", "huawei", "honor", "oppo", "vivo", "realme", "oneplus", "meizu"})
             if (vendor.contains(m)) {
@@ -712,6 +730,30 @@ public final class SetupActivity extends Activity {
                 break;
             }
         next.setEnabled(p != Setup.Phantom.ON);
+        if (p != Setup.Phantom.ON && BatteryPrompt.confirmSetupSkip(battery)) {
+            next.setOnClickListener(v -> confirmBatterySkip());
+        }
+    }
+
+    private void confirmBatterySkip() {
+        if (isFinishing() || isDestroyed()) return;
+        if (!BatteryPrompt.confirmSetupSkip(Setup.batteryUnrestricted(this))) {
+            advanceStep();
+            return;
+        }
+        if (batteryDialog != null) batteryDialog.dismiss();
+        batteryDialog = Dialogs.builder(this)
+                .setTitle(R.string.battery_warn_title)
+                .setMessage(words(getString(R.string.battery_warn_body)))
+                .setNegativeButton(R.string.battery_skip_confirm, (d, w) -> advanceStep())
+                .setPositiveButton(R.string.battery_allow, (d, w) -> Setup.requestBatteryUnrestricted(this))
+                .show();
+    }
+
+    private void advanceStep() {
+        java.util.List<Step> now = steps();
+        int at = now.indexOf(step);
+        if (at >= 0 && at + 1 < now.size()) go(now.get(at + 1));
     }
 
     /** What the firmware step looks like, other than its numbers: rebuilt when this changes. */
@@ -916,7 +958,8 @@ public final class SetupActivity extends Activity {
     private void firstBoot() {
         title.setText(words(getText(R.string.first_boot_title)));
         boolean mac = Device.current(this) == Device.MAC;
-        text(body, getText(mac ? R.string.first_boot_body_mac : R.string.first_boot_body), 16, WHITE);
+        text(body, getText(Device.current(this) == Device.VISION ? R.string.vision_intro
+                : mac ? R.string.first_boot_body_mac : R.string.first_boot_body), 16, WHITE);
         boolean firmware = Kernel.hasFirmware(this);
         if (!firmware) text(body, getString(R.string.first_boot_no_firmware), 15, RED);
         next.setText(words(getText(R.string.first_boot_start)));

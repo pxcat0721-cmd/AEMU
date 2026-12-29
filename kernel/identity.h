@@ -19,6 +19,10 @@ struct Identity {
   char kern_version[192] =
       "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8110";
   uint32_t panel_width = 1170, panel_height = 2532, panel_ppi = 460;
+  // The architecture subtype reported by hw.cpusubtype and host_info: arm64e (2) on the
+  // existing firmwares, arm64e_x1 (12) on an Armv9.5 firmware.
+  uint32_t cpu_subtype = 2;
+  char boot_args[64] = "";  // kern.bootargs
 };
 
 // Optional iOS device model identifier override (e.g. "iPhone16,2", "iPad16,6") for this boot.
@@ -37,6 +41,7 @@ const Identity& get();
 // Whether the root is a phone's (the firmware iDroid was made for), a watch's, an Apple TV's, or a Mac's.
 bool phone();
 bool watch();
+bool vision();  // Monocular Apple Vision Pro (N301AP).
 bool homeview();
 bool tv();  // tvOS family, including HomeView
 bool mac();

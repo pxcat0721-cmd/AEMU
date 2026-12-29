@@ -1131,12 +1131,13 @@ func TestJobCmdUpgradeGlassTime(t *testing.T) {
 		if err := jobCmd([]string{"-root", root, "-island-fill", "no", "-lockscreen", lock}); err != nil {
 			t.Fatal(err)
 		}
+		doc, _ := readSpringBoardPlist(t, path)
 		if lock == "yes" {
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Errorf("expected the empty managed plist to be removed, got %v", err)
+			if len(doc) != 1 || doc[disableHomeDoublePressKey] != true {
+				t.Errorf("expected only %s, got %#v", disableHomeDoublePressKey, doc)
 			}
-		} else if doc, _ := readSpringBoardPlist(t, path); len(doc) != 1 || doc["SBDontLockEver"] != true {
-			t.Errorf("expected only the lock override, got %#v", doc)
+		} else if len(doc) != 2 || doc["SBDontLockEver"] != true || doc[disableHomeDoublePressKey] != true {
+			t.Errorf("expected lock and double-press overrides, got %#v", doc)
 		}
 	}
 }
@@ -1154,13 +1155,20 @@ func TestJobCmdIslandFill(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Omitting -island-fill leaves the key untouched.
+	// Omitting -island-fill leaves the key untouched and adds SBDisableHomeButtonDoublePress.
 	if err := jobCmd([]string{"-root", root}); err != nil {
 		t.Fatalf("jobCmd default: %v", err)
 	}
 	doc, _ := readSpringBoardPlist(t, path)
-	if doc["SBDontLockEver"] != true || doc[islandFillKey] != true {
+	if doc["SBDontLockEver"] != true || doc[islandFillKey] != true || doc[disableHomeDoublePressKey] != true {
 		t.Fatalf("omitted -island-fill altered plist: %#v", doc)
+	}
+	beforeSecond, _ := os.ReadFile(path)
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("jobCmd default second: %v", err)
+	}
+	if afterSecond, _ := os.ReadFile(path); !bytes.Equal(afterSecond, beforeSecond) {
+		t.Fatalf("second jobCmd default rewrote already-synced plist")
 	}
 
 	// -island-fill no removes only the island key.
@@ -1204,8 +1212,27 @@ func TestJobCmdIslandFill(t *testing.T) {
 		t.Fatalf("jobCmd lockscreen only: %v", err)
 	}
 	doc, _ = readSpringBoardPlist(t, path)
-	if _, ok := doc["SBDontLockEver"]; ok || doc[islandFillKey] != true {
+	if _, ok := doc["SBDontLockEver"]; ok || doc[islandFillKey] != true || doc[disableHomeDoublePressKey] != true {
 		t.Fatalf("jobCmd lockscreen only mismatch: %#v", doc)
+	}
+}
+
+func TestJobCmdHomeDoublePressSkipsWatchAndTV(t *testing.T) {
+	for _, product := range []string{"Watch OS", "Apple TVOS"} {
+		root := t.TempDir()
+		sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+		if err := os.MkdirAll(filepath.Dir(sysVer), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(sysVer, map[string]any{"ProductName": product}); err != nil {
+			t.Fatal(err)
+		}
+		if err := jobCmd([]string{"-root", root}); err != nil {
+			t.Fatalf("jobCmd(%s): %v", product, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, springBoardManagedRelPath)); !os.IsNotExist(err) {
+			t.Fatalf("jobCmd(%s) unexpectedly created SpringBoard managed prefs: %v", product, err)
+		}
 	}
 }
 
@@ -1432,13 +1459,13 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// dataCmd -island-fill yes keeps XML format, Custom key, and 0600 mode while setting SBDontLockEver + fill.
+	// dataCmd -island-fill yes keeps XML format, Custom key, and 0600 mode while setting SBDontLockEver + fill + double-press disable.
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "yes"}); err != nil {
 		t.Fatalf("dataCmd -island-fill yes: %v", err)
 	}
 	doc, format := readSpringBoardPlist(t, path)
 	if format != plist.XMLFormat || doc["Custom"] != "keep" || doc["SBDontLockEver"] != true ||
-		doc[islandFillKey] != true || len(doc) != 3 {
+		doc[islandFillKey] != true || doc[disableHomeDoublePressKey] != true || len(doc) != 4 {
 		t.Fatalf("dataCmd -island-fill yes mismatch: format=%d doc=%#v", format, doc)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
@@ -1462,45 +1489,40 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 		t.Fatalf("dataCmd -island-fill keep skipped Data volume preparation: %v", err)
 	}
 
-	// dataCmd -lockscreen keeps XML + Custom, clears SBDontLockEver and island fill.
+	// dataCmd -lockscreen keeps XML + Custom + double-press disable, clears SBDontLockEver and island fill.
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen"}); err != nil {
 		t.Fatalf("dataCmd -lockscreen: %v", err)
 	}
 	doc, format = readSpringBoardPlist(t, path)
-	if format != plist.XMLFormat || doc["Custom"] != "keep" || len(doc) != 1 {
+	if format != plist.XMLFormat || doc["Custom"] != "keep" || doc[disableHomeDoublePressKey] != true || len(doc) != 2 {
 		t.Fatalf("dataCmd -lockscreen mismatch: format=%d doc=%#v", format, doc)
 	}
 
-	// dataCmd -island-fill keep on a fresh root still initializes SBDontLockEver.
+	// dataCmd -island-fill keep on a fresh root still initializes SBDontLockEver and double-press disable.
 	os.Remove(path)
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "keep"}); err != nil {
 		t.Fatalf("dataCmd -island-fill keep (missing): %v", err)
 	}
 	doc, format = readSpringBoardPlist(t, path)
-	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || len(doc) != 1 {
+	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || doc[disableHomeDoublePressKey] != true || len(doc) != 2 {
 		t.Fatalf("dataCmd -island-fill keep (missing) mismatch: format=%d doc=%#v", format, doc)
 	}
 
-	// dataCmd -lockscreen removes the plist when SBDontLockEver was its only key, and keeps it absent.
+	// dataCmd -lockscreen keeps SBDisableHomeButtonDoublePress while clearing SBDontLockEver.
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen"}); err != nil {
-		t.Fatalf("dataCmd -lockscreen remove empty: %v", err)
+		t.Fatalf("dataCmd -lockscreen keep double-press: %v", err)
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("dataCmd -lockscreen did not remove empty plist: %v", err)
-	}
-	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen"}); err != nil {
-		t.Fatalf("dataCmd -lockscreen missing noop: %v", err)
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("dataCmd -lockscreen recreated plist: %v", err)
+	doc, format = readSpringBoardPlist(t, path)
+	if format != plist.BinaryFormat || doc[disableHomeDoublePressKey] != true || len(doc) != 1 {
+		t.Fatalf("dataCmd -lockscreen keep double-press mismatch: format=%d doc=%#v", format, doc)
 	}
 
-	// dataCmd -lockscreen -island-fill yes creates a fill-only plist without SBDontLockEver.
+	// dataCmd -lockscreen -island-fill yes keeps fill + double-press disable without SBDontLockEver.
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen", "-island-fill", "yes"}); err != nil {
 		t.Fatalf("dataCmd -lockscreen -island-fill yes: %v", err)
 	}
 	doc, format = readSpringBoardPlist(t, path)
-	if format != plist.BinaryFormat || doc[islandFillKey] != true || len(doc) != 1 {
+	if format != plist.BinaryFormat || doc[islandFillKey] != true || doc[disableHomeDoublePressKey] != true || len(doc) != 2 {
 		t.Fatalf("dataCmd -lockscreen -island-fill yes mismatch: format=%d doc=%#v", format, doc)
 	}
 
@@ -1892,5 +1914,148 @@ func TestLegacyAppRequiresMatchingInstalledBundle(t *testing.T) {
 	}
 	if got, err := appBundleID(app); err != nil || got != id {
 		t.Errorf("installed app after retry: %q, %v", got, err)
+	}
+}
+
+func TestPrepareDataPreservesCoreAnimationPrefs(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	disks := filepath.Join(base, "disks")
+	if err := os.MkdirAll(disks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), testDiskHeader(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+	if err := os.MkdirAll(filepath.Dir(sysVer), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(sysVer, map[string]any{"ProductBuildVersion": "24B156"}); err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.coreanimation.plist")
+	if err := os.MkdirAll(filepath.Dir(caPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(caPath, map[string]any{
+		"ExistingPreference": "keep-me",
+		"CAEnableMedina":     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(caPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantXattrs := map[string][]byte{
+		"user.idroid.mode":  binary.LittleEndian.AppendUint16(nil, 0o444),
+		"user.idroid.owner": binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, 501), 501),
+	}
+	hasXattrs := true
+	for key, value := range wantXattrs {
+		if err := unix.Setxattr(caPath, key, value, 0); err != nil {
+			if err == unix.ENOTSUP || err == unix.EOPNOTSUPP || err == unix.ENOSYS {
+				hasXattrs = false
+				break
+			}
+			t.Fatal(err)
+		}
+	}
+
+	if err := prepareData(root, "", false, "no"); err != nil {
+		t.Fatalf("prepareData: %v", err)
+	}
+
+	raw, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatalf("read com.apple.coreanimation.plist: %v", err)
+	}
+	var got map[string]any
+	if _, err := plist.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal com.apple.coreanimation.plist: %v", err)
+	}
+	if got["CAEnableMedina"] != false {
+		t.Fatalf("CAEnableMedina = %#v, want false", got["CAEnableMedina"])
+	}
+	if got["ExistingPreference"] != "keep-me" {
+		t.Fatalf("ExistingPreference = %#v, want %q", got["ExistingPreference"], "keep-me")
+	}
+	f, err := os.Open(caPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("host mode changed: %v, %v", st, err)
+	}
+	if hasXattrs {
+		gotXattrs := readGuestMetaXattrs(int(f.Fd()))
+		for key, value := range wantXattrs {
+			if !bytes.Equal(gotXattrs[key], value) {
+				t.Errorf("%s: got %x want %x", key, gotXattrs[key], value)
+			}
+		}
+	}
+
+	setupRoot := func(t *testing.T) (string, string) {
+		t.Helper()
+		b := t.TempDir()
+		r := filepath.Join(b, "root")
+		d := filepath.Join(b, "disks")
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "disk0s1"), testDiskHeader(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sv := filepath.Join(r, "System/Library/CoreServices/SystemVersion.plist")
+		if err := os.MkdirAll(filepath.Dir(sv), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(sv, map[string]any{"ProductBuildVersion": "24B156"}); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(r, "private/var/Managed Preferences/mobile/com.apple.coreanimation.plist")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return r, p
+	}
+
+	// Malformed or non-dictionary Core Animation preferences must be preserved and must not
+	// block prepareData from completing migration and launchd setup.
+	for _, bad := range [][]byte{
+		[]byte("not a plist"),
+		[]byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array/></plist>`),
+	} {
+		badRoot, badPath := setupRoot(t)
+		if err := os.WriteFile(badPath, bad, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareData(badRoot, "", false, "no"); err != nil {
+			t.Fatalf("prepareData failed on malformed Core Animation prefs %q: %v", bad, err)
+		}
+		if gotRaw, err := os.ReadFile(badPath); err != nil || string(gotRaw) != string(bad) {
+			t.Fatalf("malformed Core Animation prefs %q were modified: %q (%v)", bad, gotRaw, err)
+		}
+		for _, want := range []string{
+			"private/var/mobile/Library/Preferences/com.apple.migration.plist",
+			"private/var/db/com.apple.xpc.launchd/disabled.plist",
+		} {
+			if _, err := os.Stat(filepath.Join(badRoot, want)); err != nil {
+				t.Fatalf("prepareData did not finish (%s missing): %v", want, err)
+			}
+		}
+	}
+
+	// Genuine filesystem errors on the preferences path must still fail prepareData.
+	ioRoot, ioPath := setupRoot(t)
+	if err := os.Mkdir(ioPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareData(ioRoot, "", false, "no"); err == nil {
+		t.Fatal("prepareData succeeded when com.apple.coreanimation.plist is a directory")
+	} else if errors.Is(err, errMalformedManagedCoreAnimationPrefs) {
+		t.Fatalf("I/O error was misclassified as malformed: %v", err)
 	}
 }

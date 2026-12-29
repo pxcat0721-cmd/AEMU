@@ -14,8 +14,6 @@
     <string name="phone_points_auto_min">স্বয়ংক্রিয় · %1$d pt (%3$d× এ %2$s, সর্বনিম্ন প্রস্থ)</string>
     <string name="phone_points_auto_fallback">স্বয়ংক্রিয় · %1$d pt (%3$d× এ %2$s)</string>
     <string name="phone_points_auto_cpu">স্বয়ংক্রিয় · CPU ব্যবহার করলে, %1$d pt (2× এ %2$s)</string>
-    <string name="phone_next_boot">সেভ হয়েছে। প্রয়োগ করতে Android অ্যাপ সেটিংসে iDroid জোর করে বন্ধ করুন এবং আবার খুলুন। ডিফল্ট হলো 3× এ 390 pt।</string>
-    <string name="phone_quality_auto">স্বয়ংক্রিয় · বুটের সময় Android ব্যাটারি সেভার চালু থাকলে 2×, অন্যথায় 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">বন্ধ</string>
     <string name="settings_dynamic_island_activities">Live Activities-এর সাথে</string>

@@ -14,8 +14,6 @@
     <string name="phone_points_auto_min">Auto · %1$d pt (%2$s pada %3$d×, lebar terkecil)</string>
     <string name="phone_points_auto_fallback">Auto · %1$d pt (%2$s pada %3$d×)</string>
     <string name="phone_points_auto_cpu">Auto · jika menggunakan CPU, %1$d pt (%2$s pada 2×)</string>
-    <string name="phone_next_boot">Disimpan. Henti paksa iDroid dalam tetapan aplikasi Android dan buka semula untuk digunakan. Lalai ialah 390 pt pada 3×.</string>
-    <string name="phone_quality_auto">Auto · 2× dengan Penjimat Bateri Android semasa but, sebaliknya 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">Mati</string>
     <string name="settings_dynamic_island_activities">Dengan Live Activities</string>

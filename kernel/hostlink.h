@@ -25,7 +25,8 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation, 6 ambient light, 7 compass device motion, 8 location), u32 microseconds
+//     4 device motion, 5 orientation, 6 ambient light, 7 compass device motion,
+//     8 location: 0 off, 1 balanced, 2 high accuracy), u32 microseconds
 //     between the samples iOS wants of it, 0: none (sensor off), u32 0. Sent when it changes and,
 //     for the sensors that are on, to a client that connects.
 //   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
@@ -36,7 +37,8 @@
 //   a display colour matrix: u32 'IDCX', u32 sequence, two zero words, then nine
 //     row-major f32 coefficients acting on linear RGB. Sent to opted-in clients.
 // Client to server, 20 bytes each but 'IDDM', 'IDKB', 'IDMD', 'IDMR', 'IDGD', 'IDGT' and 'IDGP':
-//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
+//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel,
+//   4 visionOS hover without a contact), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
 //   a relative trackpad contact: 'IDTP', same fields as 'IDTC', normalized across the trackpad;
 //   when the touch, keyboard, mouse, gamepad and sensor samples that follow happened: u32 'IDTM', u64
@@ -98,6 +100,13 @@
 //   display colour opt-in: u32 'IDCO', u32 enable (1: send 'IDCX', 0: omit), then zeros.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
+//
+// A record neither end knows, from a newer peer: where its magic is a link's ('I', then
+// three of A-Z and 0-9: kernel/panel_reader.h's link_magic) it is passed over and the
+// connection stays, as 20 bytes from a client and as a 16-byte header from the server. So
+// a new record from a client is 20 bytes, and one from the server with bytes after its
+// header goes only to a client that asked for it. Bytes that are no record end the
+// connection.
 //
 // The speaker ends at a second socket: --audio-socket, and on TCP the port after the
 // panel's. The audio driver in the guest (guest/audio) writes what the audio server mixes
@@ -277,6 +286,7 @@ struct Picture {
   uint32_t width, height;
   uint64_t bytes_per_row;
   bool rgba16f;
+  bool bgr10xr = false;  // 10-bit extended-range BGR in 32 bits (MTLPixelFormatBGR10_XR)
 };
 inline constexpr int kMaxFps = 60;
 // Nominal-deadline scanout pacer: advances `next_scan_us` by the full refresh period while
@@ -307,6 +317,10 @@ struct ScanPacer {
   }
 };
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
+// Before fork, when the compositor and input service run in different processes.
+// The input service owns the socket. The compositor forwards changes for
+// copied frames and settled screenshots, preserving per-client IDNP choices.
+void share_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
 void changed(bool shown_by_host = false);
@@ -336,5 +350,6 @@ extern const char* g_volume_socket;
 int volume_open(bool cloexec);
 void volume_before_fork();
 void volume_after_fork(bool child);
+bool is_internal_fd(int fd);
 
 }  // namespace idroid::hostlink

@@ -101,7 +101,8 @@ final class TvRemote {
             for (Iterator<Map.Entry<Long, Integer>> it = held.entrySet().iterator(); it.hasNext(); ) {
                 Map.Entry<Long, Integer> e = it.next();
                 if ((int) (e.getKey() >>> 32) == deviceId) {
-                    removed.add(e.getValue());
+                    int usage = e.getValue();
+                    if (!removed.contains(usage)) removed.add(usage);
                     it.remove();
                 }
             }
@@ -324,6 +325,7 @@ final class TvRemote {
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
                 if (heldKey != 0 || homeArmed) break;
+                if (moved) multiExceeded = true;
                 cancelTouch(timeNs, touchSink);
                 if (maxPointers > 0) {
                     recordDown(pointerId, px, py);

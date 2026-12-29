@@ -42,7 +42,7 @@ void port_gone(uint32_t) {}
 namespace trap {
 void necp_duplicated(int, int, bool, bool) {}
 void net_fd_closed(int) {}
-uint32_t voucher_receive_persona(uint32_t p) { return p; }
+uint32_t received_persona(uint32_t sent) { return sent; }
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!n) return true;
   if (!vm::range_in_guest(src, n)) return false;
@@ -216,7 +216,38 @@ static void check_lock(int fd) {
   reap(child);
 }
 
-static void record_lock() {
+// In the relay host, serving another process's requests opens and closes
+// temporary descriptors in the same table as the SETEXEC caller.
+static void relay_during_exec(uint64_t key, int first, int end) {
+  int ready[2];
+  assert(!pipe(ready));
+  auto pipe_key = fileport::keep(ready[1]);
+  assert(pipe_key);
+  pid_t child = child_process();
+  if (!child) {
+    close(ready[1]);
+    for (int i = 0; i < 4096; ++i) {
+      int writer = fileport::copy(pipe_key);
+      assert(writer >= 0);
+      if (!i) assert(write(writer, "x", 1) == 1);
+      close(writer);
+    }
+    _exit(0);
+  }
+  pollfd started{ready[0], POLLIN, 0};
+  char c;
+  assert(poll(&started, 1, 5000) == 1 && read(ready[0], &c, 1) == 1);
+  // Leave lower slots free for the relay. Keep every installed descriptor
+  // open until after the independent observer has checked the lock.
+  for (int slot = first; slot < end; ++slot)
+    assert(fileport::copy(key, nullptr, slot) == slot);
+  reap(child);
+  fileport::port_gone(pipe_key);
+  close(ready[0]);
+  close(ready[1]);
+}
+
+static void record_lock(bool relay = false) {
   const char* dir = getenv("TMPDIR");
   if (!dir) dir = access("/tmp", W_OK) ? "/data/local/tmp" : "/tmp";
   char path[1024];
@@ -232,8 +263,31 @@ static void record_lock() {
     assert(key);
   }
   check_lock(fd);
+  // Receive into a specific vacant slot with lower gaps, using both the
+  // shared queue and the overflow queue. No transient close may drop the lock.
+  int spare = open("/dev/null", O_RDONLY);
+  assert(spare >= 0);
+  int target = fcntl(spare, F_DUPFD_CLOEXEC, 42);
+  assert(target > spare);
+  int overflow = fcntl(spare, F_DUPFD_CLOEXEC, 42);
+  assert(overflow > target);
+  close(spare);
+  close(target);
+  close(overflow);
+  assert(fileport::copy(keys[0], nullptr, target) == target);
+  assert(fcntl(spare, F_GETFD) < 0 && errno == EBADF);
+  check_lock(fd);
+  assert(fileport::copy(keys[31], nullptr, overflow) == overflow);
+  check_lock(fd);
+  constexpr int first = 256, end = 768;
+  if (relay) relay_during_exec(keys[0], first, end);
   for (auto key : keys) fileport::port_gone(key);
   check_lock(fd);
+  if (relay) {
+    for (int slot = first; slot < end; ++slot) close(slot);
+  }
+  close(target);
+  close(overflow);
   close(fd);
 }
 
@@ -292,7 +346,7 @@ int main() {
   read_only();
   lifetime(false);
   lifetime(true);
-  record_lock();
+  record_lock(true);
 
   // A long-lived port must survive more creations than the table has slots.
   int fd = open("/dev/null", O_RDONLY);

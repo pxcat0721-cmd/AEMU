@@ -14,8 +14,6 @@
     <string name="phone_points_auto_min">Auto · %1$d pt (%2$s w %3$d×, najmniejsza szerokość)</string>
     <string name="phone_points_auto_fallback">Auto · %1$d pt (%2$s w %3$d×)</string>
     <string name="phone_points_auto_cpu">Auto · przy użyciu CPU: %1$d pt (%2$s w 2×)</string>
-    <string name="phone_next_boot">Zapisano. Wymuś zatrzymanie iDroid w ustawieniach aplikacji Androida i otwórz go ponownie, aby zastosować. Domyślnie: 390 pt w 3×.</string>
-    <string name="phone_quality_auto">Auto · 2× z oszczędzaniem baterii Androida przy rozruchu, w przeciwnym razie 3×</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">Wył.</string>
     <string name="settings_dynamic_island_activities">Z Wydarzeniami na żywo</string>

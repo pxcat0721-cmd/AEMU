@@ -14,6 +14,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "ipc.h"
 #include "kevent.h"
@@ -162,11 +163,41 @@ int queue_file(int fd) {
 
 int peek_file(int socket) {
   Received r;
-  if (!r.read(socket, MSG_PEEK | MSG_DONTWAIT)) return -1;
+  if (!r.read(socket, MSG_PEEK | MSG_DONTWAIT | MSG_CMSG_CLOEXEC)) return -1;
   int fd = r.fds[0];
   r.fds[0] = -1;
   if (fd < 0) errno = EBADF;
   return fd;
+}
+
+// SCM_RIGHTS selects the lowest unused fd. Temporarily fill lower holes
+// with copies of the queue socket, never the locked file. Only SETEXEC
+// needs this: fork children do not inherit POSIX record locks.
+int peek_file(int socket, int slot) {
+  if (slot < 0) return peek_file(socket);
+  // The local relay can otherwise free a lower slot just before recvmsg.
+  // Take this only after any request() for the remote queue has returned.
+  std::unique_lock relay(server_lock, std::defer_lock);
+  if (server >= 0) relay.lock();
+  std::vector<int> holes;
+  int minimum = 0;
+  int result = -1;
+  while (true) {
+    int fd = fcntl(socket, F_DUPFD_CLOEXEC, minimum);
+    if (fd < 0) break;
+    if (fd >= slot) {
+      close(fd);
+      if (fd == slot) result = peek_file(socket);
+      else errno = EBUSY;
+      break;
+    }
+    holes.push_back(fd);
+    minimum = fd + 1;
+  }
+  int error = errno;
+  for (int fd : holes) close(fd);
+  errno = error;
+  return result;
 }
 
 void* serve(void*) {
@@ -221,7 +252,7 @@ int request(uint64_t key, Op op, int fd = -1) {
   close(pair[1]);
   Received reply;
   if (sent) {
-    if (!reply.read(pair[0], 0)) error = errno;
+    if (!reply.read(pair[0], MSG_CMSG_CLOEXEC)) error = errno;
     else if (reply.packet.key != key || reply.packet.op != op) error = EIO;
     else error = reply.packet.error;
   }
@@ -429,10 +460,16 @@ uint64_t keep(int fd) {
   return key;
 }
 
-int copy(uint64_t key) {
+int copy(uint64_t key, bool* duplicated, int exec_slot) {
+  if (duplicated) *duplicated = false;
   std::lock_guard<std::mutex> lock(local_lock);
+  auto finish = [](int fd) {
+    if (fd >= 0 && trap::record_exec_cloexec) trap::record_exec_cloexec(fd);
+    return fd;
+  };
   Entry e;
   int remote = -1;
+  int shared_fd = -1;
   {
     shm::Hold hold(table->lock);
     e = table->entries[key % kSlots];
@@ -440,26 +477,36 @@ int copy(uint64_t key) {
       errno = EBADF;
       return -1;
     }
-    if (!e.owner) return peek_file(e.fd);
+    if (!e.owner) shared_fd = peek_file(e.fd, exec_slot);
     // Keep the owner from recycling e.fd until the host has taken a reference.
-    if (e.owner != getpid() && client < 0) remote = pidfd::duplicate(e.owner, e.fd);
+    else if (e.owner != getpid() && client < 0) remote = pidfd::duplicate(e.owner, e.fd);
   }
+  if (!e.owner) return finish(shared_fd);
   if (e.owner != getpid()) {
     if (client >= 0) remote = request(key, Op::Copy);
-    if (remote < 0 || !e.queued) return remote;
-    int fd = peek_file(remote);
+    if (remote < 0 || !e.queued) return finish(remote);
+    // pidfd_getfd can put the queue itself in the vacated destination.
+    if (remote == exec_slot) {
+      int moved = fcntl(remote, F_DUPFD_CLOEXEC, 0);
+      int error = errno;
+      close(remote);
+      if (moved < 0) { errno = error; return -1; }
+      remote = moved;
+    }
+    int fd = peek_file(remote, exec_slot);
     int error = errno;
     close(remote);
     errno = error;
-    return fd;
+    return finish(fd);
   }
-  if (e.queued) return peek_file(e.fd);
-  int fd = fcntl(e.fd, F_DUPFD, 0);
+  if (e.queued) return finish(peek_file(e.fd, exec_slot));
+  int fd = fcntl(e.fd, F_DUPFD_CLOEXEC, 0);
   if (fd >= 0) {
     kevent::fd_duplicated(e.fd, fd);
     trap::necp_duplicated(e.fd, fd);
+    if (duplicated) *duplicated = true;
   }
-  return fd;
+  return finish(fd);
 }
 
 void port_gone(uint64_t key) {
