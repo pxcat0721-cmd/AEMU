@@ -224,9 +224,8 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t ca
 
 namespace kevent {
 
-// Keep layout compact: the active-list fields fit into existing padding holes, and
-// EVFILT_VNODE fields add 40 bytes.
-static_assert(sizeof(Knote) == 240, "Knote must not grow");
+// Keep layout compact: the active-list and EVFILT_VNODE fields fit into existing holes/unions.
+static_assert(sizeof(Knote) == 200, "Knote must not grow");
 static_assert(sizeof(Kq) == 56, "Kq must not grow");
 
 namespace {
