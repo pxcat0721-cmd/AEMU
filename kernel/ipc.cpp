@@ -3152,7 +3152,7 @@ Msg* exc_request(const ExcAction& act, uint32_t dest, uint32_t tid, uint64_t thr
   m->dest_send_port = dest;
   m->dest_send_gen = g->ports[dest].gen;
   m->init_body(n * 4);
-  memcpy(m->body, body, n * 4);
+  memcpy(m->body_ptr(), body, n * 4);
   if (with_ports || with_token) {
     // The thread and its task, or a token that names the task and gives no control of it.
     uint32_t ids[2] = {tid, g->tasks[g_task].task_port};
@@ -3185,7 +3185,7 @@ Msg* exc_request(const ExcAction& act, uint32_t dest, uint32_t tid, uint64_t thr
 bool exc_handled(const Msg* m, uint32_t id, bool with_state, uint32_t state[kThreadState64Words]) {
   uint32_t w[5 + 2 + kThreadState64Words] = {};  // NDR, RetCode, flavor, count, state
   if (m->id != id + 100 || m->complex || m->body_len < 12) return false;
-  memcpy(w, m->body, m->body_len < sizeof w ? m->body_len : sizeof w);
+  memcpy(w, m->body_ptr(), m->body_len < sizeof w ? m->body_len : sizeof w);
   ILOG(kTrap, "  exception %u: the handler answers %d", id, static_cast<int32_t>(w[2]));
   if (w[2]) return false;  // a RetCode other than KERN_SUCCESS
   if (!with_state) return true;
@@ -3323,11 +3323,12 @@ bool deliver_corpse_backtrace(uint64_t kcdata_slot, int64_t code0, int64_t code1
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
   const int32_t exc = static_cast<int32_t>(kExcCorpseNotify);
   const uint32_t code_cnt = 2;
-  memcpy(m->body + 0, kNdr, 8);
-  memcpy(m->body + 8, &exc, 4);
-  memcpy(m->body + 12, &code_cnt, 4);
-  memcpy(m->body + 16, &code0, 8);
-  memcpy(m->body + 24, &code1, 8);
+  uint8_t* dst = m->body_ptr();
+  memcpy(dst + 0, kNdr, 8);
+  memcpy(dst + 8, &exc, 4);
+  memcpy(dst + 12, &code_cnt, 4);
+  memcpy(dst + 16, &code0, 8);
+  memcpy(dst + 24, &code1, 8);
   enqueue(dest_id, m);
   return true;
 }
