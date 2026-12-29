@@ -6129,7 +6129,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         return fd;
       };
-      InFlightCloexecOpen in_flight((lflags & O_CLOEXEC) != 0);
+      InFlightCloexecOpen in_flight((base_lflags & O_CLOEXEC) != 0);
       int fd = -1;
       int err = d::ENOENT_;
       bool stale = true;
@@ -6159,7 +6159,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (destructive & O_TRUNC) d::clear_dataless_on_truncate(nullptr, fd, true);
       if (destructive & O_APPEND) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_APPEND);
-      if (lflags & O_CLOEXEC) record_exec_cloexec(fd);
+      if (base_lflags & O_CLOEXEC) record_exec_cloexec(fd);
       return Sys::ok(static_cast<uint64_t>(fd));
     }
     case B_fsgetpath:
@@ -6206,7 +6206,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!copy_out(a[0], known, len)) return Sys::fail(d::EFAULT_);
       return Sys::ok(len);
     }
-    case B___disable_threadsignal: return Sys::ok();
     case B_net_qos_guideline: {
       if (!a[0] || a[1] != 16) return Sys::fail(d::EINVAL_);
       if (!vm::range_in_guest(a[0], 16)) return Sys::fail(d::EFAULT_);
